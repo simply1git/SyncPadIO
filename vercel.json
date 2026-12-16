@@ -5,8 +5,8 @@
   "framework": "vite",
   "rewrites": [
     {
-      "source": "/api/sb/:path*",
-      "destination": "/api/sb?__sb_path=:path*"
+      "source": "/api/sb/:__sb_path*",
+      "destination": "/api/sb"
     },
     {
       "source": "/((?!assets/|api/|.*\\.[a-zA-Z0-9]+).*)",

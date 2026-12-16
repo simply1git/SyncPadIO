@@ -44,10 +44,15 @@ export default async function handler(req) {
   }
 
   const incomingUrl = new URL(req.url);
-  let targetPath = incomingUrl.searchParams.get('__sb_path') || '';
+  const rawSbPathParam = incomingUrl.searchParams.get('__sb_path');
+  const rawLegacyPathParam = incomingUrl.searchParams.get('path');
 
+  let targetPath = rawSbPathParam || '';
   if (!targetPath && incomingUrl.pathname.startsWith('/api/sb')) {
     targetPath = incomingUrl.pathname.slice('/api/sb'.length);
+  }
+  if (!targetPath && rawLegacyPathParam) {
+    targetPath = rawLegacyPathParam;
   }
   targetPath = targetPath.replace(/^\/+/, '');
 
@@ -59,10 +64,19 @@ export default async function handler(req) {
     });
   }
 
+  // Strip Vercel's internal rewrite route params so PostgREST never mistakes them for table filters
   const forwardedParams = new URLSearchParams(incomingUrl.searchParams);
   forwardedParams.delete('__sb_path');
+  if (rawLegacyPathParam !== null && (rawLegacyPathParam === targetPath || rawLegacyPathParam === `/${targetPath}`)) {
+    forwardedParams.delete('path');
+  }
+
+  const encodedPath = targetPath
+    .split('/')
+    .map((segment) => encodeURIComponent(segment))
+    .join('/');
   const queryString = forwardedParams.toString();
-  const targetUrl = `${TARGET_ORIGIN}/${targetPath}${queryString ? `?${queryString}` : ''}`;
+  const targetUrl = `${TARGET_ORIGIN}/${encodedPath}${queryString ? `?${queryString}` : ''}`;
 
   const headers = new Headers();
   req.headers.forEach((value, key) => {

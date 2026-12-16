@@ -50,4 +50,26 @@ describe('Supabase Client ISP-Block Failover', () => {
     expect(fetchSpy).toHaveBeenCalledTimes(1);
     expect(String(fetchSpy.mock.calls[0][0])).toContain('/api/sb/rest/v1/rooms?id=eq.TEST99');
   });
+
+  it('Vercel Edge proxy strips __sb_path and path rewrite params before forwarding to Supabase', async () => {
+    // @ts-expect-error importing JS edge handler directly for regression coverage
+    const { default: edgeHandler } = await import('../../api/sb.js');
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response('[]', { status: 200 }));
+
+    const incoming = new Request(
+      'https://sync-pad-io.vercel.app/api/sb?__sb_path=rest/v1/rooms&path=rest/v1/rooms&select=id,last_activity,status&id=eq.LBMH99'
+    );
+    const res = await edgeHandler(incoming);
+    expect(res.status).toBe(200);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    const forwardedUrl = String(fetchSpy.mock.calls[0][0]);
+    expect(forwardedUrl).toBe(
+      `${supabaseUrl}/rest/v1/rooms?select=id%2Clast_activity%2Cstatus&id=eq.LBMH99`
+    );
+    expect(forwardedUrl).not.toContain('__sb_path');
+    expect(forwardedUrl).not.toContain('&path=');
+  });
 });

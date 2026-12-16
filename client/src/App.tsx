@@ -139,6 +139,7 @@ export default function App() {
   const myBeaconPathRef = useRef<string | null>(null);
   const wsPeersRef = useRef<RawParticipant[]>([]);
   const fallbackPeersRef = useRef<RawParticipant[]>([]);
+  const roomCreatePromiseRef = useRef<Promise<boolean>>(Promise.resolve(true));
   const isSyncingRef = useRef(false);
   const [myUserId] = useState(getTabUserId);
   const [myDeviceId] = useState(getDeviceCreatorId);
@@ -730,16 +731,25 @@ export default function App() {
       saveRoomOffline(cleanId, resolvedKey).catch(() => {});
 
       const initialStatus = initialKeep24h ? 'keep-24h' : 'active';
-      supabase.from('rooms').upsert({
-        id: cleanId,
-        created_at: now,
-        last_activity: now,
-        status: initialStatus
-      }, { onConflict: 'id' }).then(({ error }) => {
-        if (error) {
-          console.warn('[Room Create Notice]', error);
+      const persistRoom = async (): Promise<boolean> => {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const { error } = await supabase.from('rooms').upsert({
+            id: cleanId,
+            created_at: now,
+            last_activity: now,
+            status: initialStatus,
+          }, { onConflict: 'id' });
+          if (!error) return true;
+          if (attempt === 0) {
+            await new Promise((r) => setTimeout(r, 600));
+          } else {
+            console.warn('[Room Create Notice]', error);
+          }
         }
-      });
+        toast.error('Could not sync new room to cloud — check connection');
+        return false;
+      };
+      roomCreatePromiseRef.current = persistRoom();
 
       setupRealtimeChannel(cleanId, Boolean(initialKeep24h));
       return;
@@ -803,10 +813,31 @@ export default function App() {
     });
 
     try {
-      const { data: existingRoom, error: fetchErr } = await roomCheckPromise;
+      let { data: existingRoom, error: fetchErr } = await roomCheckPromise;
 
-      if (fetchErr && import.meta.env.DEV) {
-        console.warn('Room check notice:', fetchErr);
+      // Single quick retry on transient 5xx/proxy reset before giving up
+      if (fetchErr && navigator.onLine) {
+        await new Promise((r) => setTimeout(r, 350));
+        const retryRes = await supabase
+          .from('rooms')
+          .select('id, last_activity, status')
+          .eq('id', cleanId)
+          .maybeSingle();
+        existingRoom = retryRes.data;
+        fetchErr = retryRes.error;
+      }
+
+      if (fetchErr) {
+        if (import.meta.env.DEV) {
+          console.warn('Room check notice:', fetchErr);
+        }
+        toast.error(`Unable to verify room "${cleanId}". Please retry.`);
+        setIsJoined(false);
+        setRoomId('');
+        setSnippets([]);
+        setFiles([]);
+        setIsJoining(false);
+        return;
       }
 
       if (!existingRoom) {
@@ -1007,6 +1038,7 @@ export default function App() {
     setSnippets(prev => [...prev, optimistic]);
 
     try {
+      await roomCreatePromiseRef.current;
       const { data, error } = await supabase.from('snippets')
         .insert({
           room_id: roomId,
@@ -1057,6 +1089,8 @@ export default function App() {
 
     const uid = `${Date.now()}-${file.name}`;
     setUploads(prev => [...prev, { id: uid, name: file.name, progress: 0, done: false }]);
+
+    await roomCreatePromiseRef.current;
 
     const { promise, abort } = uploadFileToRoom({
       roomId,
