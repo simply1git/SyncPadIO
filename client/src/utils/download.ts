@@ -1,4 +1,5 @@
 import { safeDecryptFile, getMimeTypeFromName } from './crypto';
+import { fetchWithSupabaseFallback } from '../supabaseClient';
 
 /**
  * Download a file with streaming progress tracking and automatic client-side decryption.
@@ -15,7 +16,7 @@ export async function downloadWithProgress(
   roomId?: string,
   encryptionKey?: string
 ): Promise<void> {
-  const res = await fetch(url, { signal });
+  const res = await fetchWithSupabaseFallback(url, { signal });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
 
   const contentLength = res.headers.get('Content-Length');

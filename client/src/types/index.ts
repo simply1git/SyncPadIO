@@ -74,10 +74,12 @@ export interface P2PTunnelState {
 }
 
 export interface WebRTCSignalPayload {
-  type: 'offer' | 'answer' | 'candidate' | 'cancel' | 'request' | 'peer-ready';
+  type: 'offer' | 'answer' | 'candidate' | 'cancel' | 'request' | 'peer-ready' | 'peer-ack';
   transferId?: string;
   fromUserId: string;
   toUserId?: string;
+  userName?: string;
+  httpFallback?: boolean;
   sdp?: RTCSessionDescriptionInit;
   candidate?: RTCIceCandidateInit;
   fileMeta?: {

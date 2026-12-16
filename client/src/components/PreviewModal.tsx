@@ -3,6 +3,7 @@ import { X, Download, ShieldCheck, Loader2 } from 'lucide-react';
 import { FileData } from '../types';
 import { downloadWithProgress, triggerSave } from '../utils/download';
 import { safeDecryptFile, getMimeTypeFromName, isFileEncrypted } from '../utils/crypto';
+import { fetchWithSupabaseFallback, rewriteSupabaseUrlToProxy, isProxyFallbackActive } from '../supabaseClient';
 
 interface Props {
   file: FileData;
@@ -46,7 +47,7 @@ export function PreviewModal({ file, roomId, encryptionKey, onClose }: Props) {
           // Direct in-memory blob (e.g. WebRTC P2P stream or already decrypted)
           setPreviewUrl(file.url);
         } else if (encrypted || roomId) {
-          const res = await fetch(file.url);
+          const res = await fetchWithSupabaseFallback(file.url);
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const buf = await res.arrayBuffer();
           const mimeType = getMimeTypeFromName(file.name);
@@ -57,12 +58,12 @@ export function PreviewModal({ file, roomId, encryptionKey, onClose }: Props) {
           setPreviewUrl(createdBlobUrl);
           setDecryptedBlob(blob);
         } else {
-          setPreviewUrl(file.url);
+          setPreviewUrl(isProxyFallbackActive() ? rewriteSupabaseUrlToProxy(file.url) : file.url);
         }
       } catch (err) {
         if (import.meta.env.DEV) console.warn('[Preview] Failed to decrypt preview:', err);
-        // Fallback to raw URL
-        if (active) setPreviewUrl(file.url);
+        // Fallback to proxied or raw URL
+        if (active) setPreviewUrl(isProxyFallbackActive() ? rewriteSupabaseUrlToProxy(file.url) : file.url);
       } finally {
         if (active) setIsLoading(false);
       }

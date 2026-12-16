@@ -4,6 +4,7 @@ import { downloadWithProgress } from '../utils/download';
 import { getFileType } from '../utils/fileIcons';
 import { formatFileSize } from '../utils/helpers';
 import { isFileEncrypted } from '../utils/crypto';
+import { isProxyFallbackActive, rewriteSupabaseUrlToProxy } from '../supabaseClient';
 import { FileData } from '../types';
 
 interface Props {
@@ -119,11 +120,20 @@ export function FileCard({
       >
         {isImage && !encrypted ? (
           <img
-            src={file.url}
+            src={isProxyFallbackActive() ? rewriteSupabaseUrlToProxy(file.url) : file.url}
             alt={file.name}
             className="w-full h-full object-cover"
             loading="lazy"
-            onError={e => { (e.target as HTMLImageElement).style.display = 'none'; }}
+            onError={e => {
+              const img = e.target as HTMLImageElement;
+              const proxied = rewriteSupabaseUrlToProxy(file.url);
+              if (!img.dataset.proxyTried && proxied !== img.src) {
+                img.dataset.proxyTried = '1';
+                img.src = proxied;
+              } else {
+                img.style.display = 'none';
+              }
+            }}
           />
         ) : (
           <Icon size={36} style={{ color, opacity: 0.8 }} />

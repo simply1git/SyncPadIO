@@ -13,6 +13,7 @@ export default defineConfig({
         cleanupOutdatedCaches: true,
         skipWaiting: true,
         clientsClaim: true,
+        navigateFallbackDenylist: [/^\/api\//],
         runtimeCaching: [
           {
             urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
@@ -95,6 +96,13 @@ export default defineConfig({
   server: {
     host: true,
     port: 5173,
+    proxy: {
+      '/api/sb': {
+        target: 'https://fxjmaajktqehnaergnky.supabase.co',
+        changeOrigin: true,
+        rewrite: (path) => path.replace(/^\/api\/sb/, ''),
+      },
+    },
   },
   build: {
     rollupOptions: {

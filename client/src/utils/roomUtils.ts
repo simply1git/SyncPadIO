@@ -1,4 +1,11 @@
-import { supabase, supabaseUrl, supabaseAnonKey } from '../supabaseClient';
+import {
+  supabase,
+  supabaseUrl,
+  supabaseAnonKey,
+  isProxyFallbackActive,
+  activateProxyFallback,
+  getProxyBaseUrl,
+} from '../supabaseClient';
 import { validateFile } from './helpers';
 import { encryptFile } from './crypto';
 
@@ -52,59 +59,78 @@ export const uploadFileToRoom = ({
         if (isAborted) return reject(new Error('Upload cancelled'));
         onProgress?.(8);
 
-        // 2. Transmit raw binary ciphertext over XHR
-        xhr = new XMLHttpRequest();
+        // 2. Transmit raw binary ciphertext over XHR (with automatic proxy fallback for ISP blocks)
+        const MAX_EDGE_PROXY_BYTES = 4.4 * 1024 * 1024;
+        const sendViaXhr = (baseOrigin: string, canRetryViaProxy: boolean) => {
+          const currentXhr = new XMLHttpRequest();
+          xhr = currentXhr;
 
-        xhr.upload.addEventListener('progress', (e) => {
-          if (e.lengthComputable) {
-            onProgress?.(Math.round(8 + (e.loaded / e.total) * 78));
-          }
-        });
-
-        xhr.addEventListener('load', async () => {
-          if (!xhr) return;
-          if (xhr.status >= 200 && xhr.status < 300) {
-            onProgress?.(90);
-            const { data: urlData } = supabase.storage.from('uploads').getPublicUrl(storagePath);
-            const { data: fileRecord, error: dbError } = await supabase
-              .from('files')
-              .insert({
-                room_id: roomId,
-                name: file.name,
-                size: file.size,
-                url: urlData.publicUrl,
-                timestamp,
-                storage_path: storagePath,
-                uploader_name: uploaderName
-              })
-              .select().single();
-
-            if (dbError) {
-              await supabase.storage.from('uploads').remove([storagePath]);
-              return reject(dbError);
+          currentXhr.upload.addEventListener('progress', (e) => {
+            if (e.lengthComputable) {
+              onProgress?.(Math.round(8 + (e.loaded / e.total) * 78));
             }
-            if (import.meta.env.DEV) console.log(`[Upload E2EE] ${file.name} → ${storagePath}`);
-            onProgress?.(100);
-            resolve({
-              ...(fileRecord as Record<string, unknown>),
-              is_encrypted: true
-            });
-          } else {
-            let msg = `Upload failed (HTTP ${xhr.status})`;
-            try { msg = JSON.parse(xhr.responseText)?.message ?? msg; } catch { /* ignore */ }
-            reject(new Error(msg));
-          }
-        });
+          });
 
-        xhr.addEventListener('error', () => reject(new Error('Network error during upload')));
-        xhr.addEventListener('abort', () => reject(new Error('Upload cancelled')));
+          currentXhr.addEventListener('load', async () => {
+            if (currentXhr.status >= 200 && currentXhr.status < 300) {
+              onProgress?.(90);
+              const { data: urlData } = supabase.storage.from('uploads').getPublicUrl(storagePath);
+              const { data: fileRecord, error: dbError } = await supabase
+                .from('files')
+                .insert({
+                  room_id: roomId,
+                  name: file.name,
+                  size: file.size,
+                  url: urlData.publicUrl,
+                  timestamp,
+                  storage_path: storagePath,
+                  uploader_name: uploaderName
+                })
+                .select().single();
 
-        xhr.open('POST', `${supabaseUrl}/storage/v1/object/uploads/${storagePath}`);
-        xhr.setRequestHeader('Authorization', `Bearer ${supabaseAnonKey}`);
-        xhr.setRequestHeader('Content-Type', 'application/octet-stream');
-        xhr.setRequestHeader('x-upsert', 'false');
-        xhr.setRequestHeader('Cache-Control', 'no-cache');
-        xhr.send(encryptedBlob);
+              if (dbError) {
+                await supabase.storage.from('uploads').remove([storagePath]);
+                return reject(dbError);
+              }
+              if (import.meta.env.DEV) console.log(`[Upload E2EE] ${file.name} → ${storagePath}`);
+              onProgress?.(100);
+              resolve({
+                ...(fileRecord as Record<string, unknown>),
+                is_encrypted: true
+              });
+            } else {
+              let msg = `Upload failed (HTTP ${currentXhr.status})`;
+              try { msg = JSON.parse(currentXhr.responseText)?.message ?? msg; } catch { /* ignore */ }
+              reject(new Error(msg));
+            }
+          });
+
+          currentXhr.addEventListener('error', () => {
+            if (canRetryViaProxy && !isAborted) {
+              activateProxyFallback();
+              if (encryptedBlob.size <= MAX_EDGE_PROXY_BYTES) {
+                sendViaXhr(getProxyBaseUrl(), false);
+                return;
+              }
+              reject(new Error('Direct Cloud blocked by ISP for >4.4 MB files — use Direct P2P Stream instead!'));
+              return;
+            }
+            reject(new Error('Network error during upload'));
+          });
+
+          currentXhr.addEventListener('abort', () => reject(new Error('Upload cancelled')));
+
+          currentXhr.open('POST', `${baseOrigin}/storage/v1/object/uploads/${storagePath}`);
+          currentXhr.setRequestHeader('apikey', supabaseAnonKey);
+          currentXhr.setRequestHeader('Authorization', `Bearer ${supabaseAnonKey}`);
+          currentXhr.setRequestHeader('Content-Type', 'application/octet-stream');
+          currentXhr.setRequestHeader('x-upsert', 'false');
+          currentXhr.setRequestHeader('Cache-Control', 'no-cache');
+          currentXhr.send(encryptedBlob);
+        };
+
+        const useProxyFirst = isProxyFallbackActive() && encryptedBlob.size <= MAX_EDGE_PROXY_BYTES;
+        sendViaXhr(useProxyFirst ? getProxyBaseUrl() : supabaseUrl, !useProxyFirst);
       } catch (encErr) {
         reject(encErr instanceof Error ? encErr : new Error('Encryption failed prior to upload'));
       }

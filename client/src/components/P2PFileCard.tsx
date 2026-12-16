@@ -154,38 +154,64 @@ export function P2PFileCard({
         </div>
 
         {/* Actions (exact match to FileCard) */}
-        <div className="flex gap-1.5 items-center">
-          <button
-            onClick={() => onDownload(transfer)}
-            className="btn-ghost flex items-center gap-1 text-xs py-1.5 px-2 flex-1 justify-center font-medium rounded-lg"
-            style={{ color: 'var(--text)' }}
-            title="Download file"
-            aria-label={`Download ${transfer.fileName}`}
-          >
-            <Download size={12} className="text-accent" />
-            Download
-          </button>
-          {canNativeShare && (
-            <button
-              onClick={handleNativeShare}
-              className="btn-ghost p-1.5 rounded-lg"
-              title="Share / Save to Camera Roll"
-              aria-label={`Share ${transfer.fileName}`}
+        {transfer.status === 'failed' || transfer.status === 'cancelled' ? (
+          <div className="flex items-center justify-between gap-1.5">
+            <span
+              className="text-[11px] font-medium truncate px-2 py-1 rounded-md flex-1 text-center"
+              style={{
+                background: 'rgba(239, 68, 68, 0.12)',
+                color: '#f87171',
+                border: '1px solid rgba(239, 68, 68, 0.25)',
+              }}
+              title={transfer.error || (transfer.status === 'cancelled' ? 'Cancelled' : 'Transfer failed')}
             >
-              <Share2 size={13} style={{ color: 'var(--accent)' }} />
-            </button>
-          )}
-          {onDismiss && (
+              {transfer.status === 'cancelled' ? 'Cancelled' : 'Failed · Check peer'}
+            </span>
+            {onDismiss && (
+              <button
+                onClick={() => onDismiss(transfer.id)}
+                className="btn-ghost p-1.5 rounded-lg hover:text-red-400"
+                title="Dismiss"
+                aria-label={`Dismiss ${transfer.fileName}`}
+              >
+                <Trash2 size={13} style={{ color: '#ef4444' }} />
+              </button>
+            )}
+          </div>
+        ) : (
+          <div className="flex gap-1.5 items-center">
             <button
-              onClick={() => onDismiss(transfer.id)}
-              className="btn-ghost p-1.5 rounded-lg hover:text-red-400"
-              title="Delete"
-              aria-label={`Delete ${transfer.fileName}`}
+              onClick={() => onDownload(transfer)}
+              className="btn-ghost flex items-center gap-1 text-xs py-1.5 px-2 flex-1 justify-center font-medium rounded-lg"
+              style={{ color: 'var(--text)' }}
+              title="Download file"
+              aria-label={`Download ${transfer.fileName}`}
             >
-              <Trash2 size={13} style={{ color: '#ef4444' }} />
+              <Download size={12} className="text-accent" />
+              Download
             </button>
-          )}
-        </div>
+            {canNativeShare && (
+              <button
+                onClick={handleNativeShare}
+                className="btn-ghost p-1.5 rounded-lg"
+                title="Share / Save to Camera Roll"
+                aria-label={`Share ${transfer.fileName}`}
+              >
+                <Share2 size={13} style={{ color: 'var(--accent)' }} />
+              </button>
+            )}
+            {onDismiss && (
+              <button
+                onClick={() => onDismiss(transfer.id)}
+                className="btn-ghost p-1.5 rounded-lg hover:text-red-400"
+                title="Delete"
+                aria-label={`Delete ${transfer.fileName}`}
+              >
+                <Trash2 size={13} style={{ color: '#ef4444' }} />
+              </button>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

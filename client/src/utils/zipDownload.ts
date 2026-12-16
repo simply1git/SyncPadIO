@@ -7,6 +7,7 @@
 import JSZip from 'jszip';
 import { safeDecryptFile, getMimeTypeFromName } from './crypto';
 import { getUniqueZipFileName } from './helpers';
+import { fetchWithSupabaseFallback } from '../supabaseClient';
 
 export interface FileToDownload {
   name: string;
@@ -40,7 +41,7 @@ export const downloadFilesAsZip = async (
       try {
         if (signal?.aborted) throw new Error('Download cancelled');
 
-        const response = await fetch(file.url, { signal });
+        const response = await fetchWithSupabaseFallback(file.url, { signal });
         if (!response.ok) throw new Error(`Failed to fetch ${file.name}`);
 
         const buf = await response.arrayBuffer();
@@ -108,7 +109,7 @@ export const downloadFilesSequential = async (
 
     const file = files[i];
     try {
-      const response = await fetch(file.url, { signal });
+      const response = await fetchWithSupabaseFallback(file.url, { signal });
       if (!response.ok) throw new Error(`Failed to fetch ${file.name}`);
 
       const buf = await response.arrayBuffer();

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useCallback } from 'react';
 import { supabase } from '../supabaseClient';
+import { cleanupRoomSignals } from '../utils/httpFallbackSync';
 
 interface RoomLifecycleOptions {
   roomId: string;
@@ -52,6 +53,9 @@ export const useRoomLifecycle = ({
       if (files?.length) {
         await supabase.storage.from('uploads').remove(files.map(f => f.storage_path));
       }
+
+      // Clean up any ephemeral fallback signaling files in storage
+      await cleanupRoomSignals(currentRoomId);
 
       // 2. Delete room from database (cascades to snippets and files table)
       const { error } = await supabase.from('rooms').delete().eq('id', currentRoomId);

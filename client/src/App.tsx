@@ -39,18 +39,47 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { usePWAInstall } from './hooks/usePWAInstall';
 import { WebRTCTransferService } from './utils/webrtcTransfer';
 import { hasRoomPasskey, isRoomLocked } from './utils/webAuthn';
-import { Snippet, FileData, UploadItem, ConnectionStatusType, P2PTransfer, P2PTunnelState } from './types';
+import {
+  sendRealtimeHttpBroadcast,
+  publishPresenceBeacon,
+  publishSignalMailbox,
+  pollFallbackMailbox,
+} from './utils/httpFallbackSync';
+import { Snippet, FileData, UploadItem, ConnectionStatusType, P2PTransfer, P2PTunnelState, WebRTCSignalPayload } from './types';
 
-const STORAGE_KEY_USER_ID = 'syncpad_user_id';
+const STORAGE_KEY_DEVICE_ID = 'syncpad_user_id';
+const SESSION_KEY_TAB_USER_ID = 'syncpad_tab_user_id';
 const STORAGE_KEY_USER_NAME = 'syncpad_user_name';
 
-const getPersistentUserId = (): string => {
-  let userId = localStorage.getItem(STORAGE_KEY_USER_ID);
-  if (!userId) {
-    userId = generateUserId();
-    try { localStorage.setItem(STORAGE_KEY_USER_ID, userId); } catch { /* ignore */ }
+const getDeviceCreatorId = (): string => {
+  try {
+    let deviceId = localStorage.getItem(STORAGE_KEY_DEVICE_ID);
+    if (!deviceId) {
+      deviceId = generateUserId();
+      localStorage.setItem(STORAGE_KEY_DEVICE_ID, deviceId);
+    }
+    return deviceId;
+  } catch {
+    return generateUserId();
   }
-  return userId;
+};
+
+/**
+ * Generates a unique per-tab peer ID stored in sessionStorage so reloading
+ * preserves identity while multiple tabs or PWA+browser windows on the same
+ * device still form distinct WebRTC peers without ignoring each other.
+ */
+const getTabUserId = (): string => {
+  try {
+    let tabId = sessionStorage.getItem(SESSION_KEY_TAB_USER_ID);
+    if (!tabId) {
+      tabId = generateUserId();
+      sessionStorage.setItem(SESSION_KEY_TAB_USER_ID, tabId);
+    }
+    return tabId;
+  } catch {
+    return generateUserId();
+  }
 };
 
 export default function App() {
@@ -103,8 +132,16 @@ export default function App() {
   const p2pServiceRef = useRef<WebRTCTransferService | null>(null);
   const abortMapRef = useRef<Map<string, () => void>>(new Map());
   const desertionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const httpFallbackCleanupRef = useRef<(() => void) | null>(null);
+  const httpFallbackActiveRef = useRef(false);
+  const peerUsesHttpFallbackRef = useRef<Set<string>>(new Set());
+  const seenFallbackSignalsRef = useRef<Set<string>>(new Set());
+  const myBeaconPathRef = useRef<string | null>(null);
+  const wsPeersRef = useRef<RawParticipant[]>([]);
+  const fallbackPeersRef = useRef<RawParticipant[]>([]);
   const isSyncingRef = useRef(false);
-  const [myUserId] = useState(getPersistentUserId);
+  const [myUserId] = useState(getTabUserId);
+  const [myDeviceId] = useState(getDeviceCreatorId);
   const isJoinedRef = useRef(isJoined);
   const roomIdRef = useRef(roomId);
   const userNameRef = useRef(userName);
@@ -123,6 +160,10 @@ export default function App() {
     return () => {
       unsubTransfers();
       unsubTunnel();
+      if (httpFallbackCleanupRef.current) {
+        httpFallbackCleanupRef.current();
+        httpFallbackCleanupRef.current = null;
+      }
       service.cleanup();
     };
   }, [myUserId]);
@@ -259,19 +300,220 @@ export default function App() {
           joined: Date.now(),
         }).catch(() => {});
       }
+      if (httpFallbackActiveRef.current && roomIdRef.current) {
+        publishPresenceBeacon(
+          roomIdRef.current,
+          myUserId,
+          trimmed,
+          Date.now(),
+          myBeaconPathRef.current
+        ).then((path) => {
+          if (path) myBeaconPathRef.current = path;
+        });
+      }
       toast.success(`Display name set to "${trimmed}"`);
     }
     setShowNameModal(false);
   };
 
-  // ── High-Speed Realtime Channel Setup ──────────────────────────────────
+  // ── High-Speed Realtime Channel Setup (with Automatic HTTP Fallback) ───
   const setupRealtimeChannel = useCallback((cleanId: string, is24h: boolean) => {
+    if (httpFallbackCleanupRef.current) {
+      httpFallbackCleanupRef.current();
+      httpFallbackCleanupRef.current = null;
+    }
     if (channelRef.current) {
       supabase.removeChannel(channelRef.current);
       channelRef.current = null;
     }
 
+    httpFallbackActiveRef.current = false;
+    peerUsesHttpFallbackRef.current.clear();
+    seenFallbackSignalsRef.current.clear();
+    wsPeersRef.current = [];
+    fallbackPeersRef.current = [];
+    myBeaconPathRef.current = null;
+
     const ch = supabase.channel(`room:${cleanId}`);
+
+    const syncCombinedParticipants = () => {
+      const merged: RawParticipant[] = [
+        {
+          userId: myUserId,
+          userName: userNameRef.current.trim() || 'Anonymous',
+          joined: Date.now(),
+        },
+        ...wsPeersRef.current.filter((p) => p.userId !== myUserId),
+        ...fallbackPeersRef.current.filter((p) => p.userId !== myUserId),
+      ];
+      const disambiguated = disambiguateParticipants(merged, myUserId);
+      setParticipants(disambiguated);
+      const count = Math.max(1, disambiguated.length);
+      setUserCount(count);
+      return disambiguated;
+    };
+
+    const dispatchSignal = async (signal: WebRTCSignalPayload) => {
+      const enriched: WebRTCSignalPayload = {
+        ...signal,
+        userName: userNameRef.current.trim() || 'Anonymous',
+        httpFallback: httpFallbackActiveRef.current,
+      };
+
+      const targetUsesFallback = Boolean(
+        signal.toUserId && peerUsesHttpFallbackRef.current.has(signal.toUserId)
+      );
+      const needsMailbox =
+        ch.state !== 'joined' || targetUsesFallback || peerUsesHttpFallbackRef.current.size > 0;
+
+      if (ch.state === 'joined') {
+        ch.send({
+          type: 'broadcast',
+          event: 'webrtc-signal',
+          payload: enriched,
+        }).catch(() => {});
+      } else {
+        // Fallback when WS is unreachable (reaches WS-connected remote peers via HTTP Broadcast)
+        sendRealtimeHttpBroadcast(cleanId, 'webrtc-signal', enriched).catch(() => {});
+      }
+
+      if (needsMailbox) {
+        publishSignalMailbox(cleanId, enriched).catch(() => {});
+      }
+    };
+
+    if (p2pServiceRef.current) {
+      p2pServiceRef.current.setSignalSender(dispatchSignal);
+    }
+
+    let disposed = false;
+    let pollInterval: ReturnType<typeof setInterval> | null = null;
+    let beaconInterval: ReturnType<typeof setInterval> | null = null;
+
+    const runHttpPollCycle = async () => {
+      if (disposed || !isJoinedRef.current || roomIdRef.current !== cleanId) return;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+
+      try {
+        if (ch.state !== 'joined') {
+          const [snipRes, fileRes] = await Promise.all([
+            supabase.from('snippets').select('*').eq('room_id', cleanId).order('timestamp'),
+            supabase.from('files').select('*').eq('room_id', cleanId).order('timestamp'),
+          ]);
+
+          if (!snipRes.error && snipRes.data) {
+            setConnStatus('connected');
+            const fresh = snipRes.data as Snippet[];
+            setSnippets((prev) => {
+              const pending = prev.filter((s) => s.sync_status === 'pending');
+              const existingIds = new Set(fresh.map((s) => s.id));
+              const merged = [...fresh, ...pending.filter((p) => !existingIds.has(p.id))];
+              if (merged.length === prev.length && merged.every((s, idx) => s.id === prev[idx]?.id)) {
+                return prev;
+              }
+              saveSnippetsOffline(cleanId, merged).catch(() => {});
+              return merged;
+            });
+          }
+
+          if (!fileRes.error && fileRes.data) {
+            const freshFiles = fileRes.data as FileData[];
+            setFiles((prev) => {
+              if (freshFiles.length === prev.length && freshFiles.every((f, idx) => f.id === prev[idx]?.id)) {
+                return prev;
+              }
+              saveFilesOffline(cleanId, freshFiles).catch(() => {});
+              return freshFiles;
+            });
+          }
+        }
+
+        const { signals, peers } = await pollFallbackMailbox(
+          cleanId,
+          myUserId,
+          seenFallbackSignalsRef.current
+        );
+
+        if (peers.length > 0) {
+          peers.forEach((p) => peerUsesHttpFallbackRef.current.add(p.userId));
+          fallbackPeersRef.current = peers;
+          const disambiguated = syncCombinedParticipants();
+          const remote = disambiguated.find((p) => !p.isMe);
+          if (remote && p2pServiceRef.current) {
+            p2pServiceRef.current.prewarm(remote.userId);
+          }
+        } else if (fallbackPeersRef.current.length > 0) {
+          fallbackPeersRef.current = [];
+          syncCombinedParticipants();
+        }
+
+        for (const sig of signals) {
+          if (sig.httpFallback) {
+            peerUsesHttpFallbackRef.current.add(sig.fromUserId);
+          }
+          if (p2pServiceRef.current) {
+            await p2pServiceRef.current.handleSignal(sig);
+          }
+        }
+      } catch {
+        // Retry next cycle
+      }
+    };
+
+    const activateHttpFallbackLoop = () => {
+      if (disposed || httpFallbackActiveRef.current) return;
+      httpFallbackActiveRef.current = true;
+
+      // Announce self immediately via HTTP Broadcast + Presence Beacon
+      const now = Date.now();
+      publishPresenceBeacon(
+        cleanId,
+        myUserId,
+        userNameRef.current.trim() || 'Anonymous',
+        now,
+        myBeaconPathRef.current
+      ).then((path) => {
+        if (path) myBeaconPathRef.current = path;
+      });
+
+      dispatchSignal({
+        type: 'peer-ready',
+        fromUserId: myUserId,
+      });
+
+      runHttpPollCycle();
+      pollInterval = setInterval(runHttpPollCycle, 2500);
+      beaconInterval = setInterval(() => {
+        if (disposed || !isJoinedRef.current) return;
+        publishPresenceBeacon(
+          cleanId,
+          myUserId,
+          userNameRef.current.trim() || 'Anonymous',
+          Date.now(),
+          myBeaconPathRef.current
+        ).then((path) => {
+          if (path) myBeaconPathRef.current = path;
+        });
+      }, 12000);
+    };
+
+    const wsWatchdogTimer = setTimeout(() => {
+      if (!disposed && ch.state !== 'joined') {
+        activateHttpFallbackLoop();
+      }
+    }, 3500);
+
+    httpFallbackCleanupRef.current = () => {
+      disposed = true;
+      clearTimeout(wsWatchdogTimer);
+      if (pollInterval) clearInterval(pollInterval);
+      if (beaconInterval) clearInterval(beaconInterval);
+      httpFallbackActiveRef.current = false;
+      if (myBeaconPathRef.current) {
+        supabase.storage.from('uploads').remove([myBeaconPathRef.current]).catch(() => {});
+        myBeaconPathRef.current = null;
+      }
+    };
 
     ch.on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'snippets', filter: `room_id=eq.${cleanId}` },
       (p) => {
@@ -312,7 +554,8 @@ export default function App() {
           return updated;
         });
       }
-    )
+    );
+
     const handlePresenceUpdate = () => {
       const state = ch.presenceState();
       const rawList: RawParticipant[] = [];
@@ -328,15 +571,13 @@ export default function App() {
           }
         }
       }
-      const disambiguated = disambiguateParticipants(rawList, myUserId);
-      setParticipants(disambiguated);
-      const count = Math.max(1, disambiguated.length);
-      setUserCount(count);
-      return { count, state };
+      wsPeersRef.current = rawList;
+      const disambiguated = syncCombinedParticipants();
+      return { count: Math.max(1, disambiguated.length), disambiguated, state };
     };
 
     ch.on('presence', { event: 'sync' }, () => {
-      const { count, state } = handlePresenceUpdate();
+      const { count, disambiguated } = handlePresenceUpdate();
       if (desertionTimerRef.current) {
         clearTimeout(desertionTimerRef.current);
         desertionTimerRef.current = null;
@@ -344,25 +585,17 @@ export default function App() {
 
       // Automatic Pre-Warming: find remote peer userId and pre-warm P2P connection!
       if (count > 1 && p2pServiceRef.current && ch.state === 'joined') {
-        let peerUser: string | undefined;
-        for (const key of Object.keys(state)) {
-          const list = state[key] as Array<{ user?: string }>;
-          for (const item of list) {
-            if (item.user && item.user !== myUserId) {
-              peerUser = item.user;
-              break;
-            }
-          }
-          if (peerUser) break;
-        }
-        if (peerUser) {
-          p2pServiceRef.current.prewarm(peerUser);
+        const remote = disambiguated.find((p) => !p.isMe);
+        if (remote) {
+          p2pServiceRef.current.prewarm(remote.userId);
         }
       }
     })
     .on('presence', { event: 'leave' }, () => {
-      const { count } = handlePresenceUpdate();
-      if (count === 0) {
+      const state = ch.presenceState();
+      const wsTotal = Object.values(state).reduce((a, v) => a + v.length, 0);
+      handlePresenceUpdate();
+      if (wsTotal === 0 && fallbackPeersRef.current.length === 0) {
         if (is24h) {
           updateLastActivity(true);
         } else {
@@ -387,12 +620,32 @@ export default function App() {
       }
     )
     .on('broadcast', { event: 'webrtc-signal' }, (res) => {
-      if (p2pServiceRef.current && res.payload) {
-        p2pServiceRef.current.handleSignal(res.payload);
+      const sig = res.payload as WebRTCSignalPayload | undefined;
+      if (!sig || sig.fromUserId === myUserId) return;
+
+      if (sig.httpFallback) {
+        peerUsesHttpFallbackRef.current.add(sig.fromUserId);
+        if (!fallbackPeersRef.current.some((p) => p.userId === sig.fromUserId)) {
+          fallbackPeersRef.current = [
+            ...fallbackPeersRef.current,
+            {
+              userId: sig.fromUserId,
+              userName: sig.userName || 'Anonymous',
+              joined: Date.now(),
+            },
+          ];
+          syncCombinedParticipants();
+        }
+      }
+
+      if (p2pServiceRef.current) {
+        p2pServiceRef.current.handleSignal(sig);
       }
     })
     .subscribe(async (status) => {
       if (status === 'SUBSCRIBED') {
+        clearTimeout(wsWatchdogTimer);
+        httpFallbackActiveRef.current = false;
         setConnStatus('connected');
         await ch.track({
           user: myUserId,
@@ -401,37 +654,20 @@ export default function App() {
         });
 
         // Broadcast peer-ready to existing peers
-        try {
-          await ch.send({
-            type: 'broadcast',
-            event: 'webrtc-signal',
-            payload: {
-              type: 'peer-ready',
-              fromUserId: myUserId,
-            },
-          });
-        } catch {
-          // Ignored
-        }
+        await dispatchSignal({
+          type: 'peer-ready',
+          fromUserId: myUserId,
+        });
       } else if (status === 'CLOSED' || status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
-        setConnStatus('offline');
+        if (typeof navigator !== 'undefined' && !navigator.onLine) {
+          setConnStatus('offline');
+        } else {
+          activateHttpFallbackLoop();
+        }
       }
     });
 
     channelRef.current = ch;
-    if (p2pServiceRef.current) {
-      p2pServiceRef.current.setSignalSender(async (signal) => {
-        try {
-          await ch.send({
-            type: 'broadcast',
-            event: 'webrtc-signal',
-            payload: signal,
-          });
-        } catch (e) {
-          console.warn('[WebRTC Signal Send Notice]', e);
-        }
-      });
-    }
     setConnStatus('connecting');
 
     if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
@@ -467,7 +703,7 @@ export default function App() {
     // 2. Identify if current user is the room creator
     try {
       const creatorId = localStorage.getItem('syncpad_creator_' + cleanId);
-      setIsCreator(creatorId === myUserId);
+      setIsCreator(creatorId === myDeviceId || creatorId === myUserId);
     } catch {
       setIsCreator(false);
     }
@@ -647,7 +883,7 @@ export default function App() {
     } finally {
       setIsJoining(false);
     }
-  }, [myUserId, deleteRoom, flushPendingOfflineSnippets, setupRealtimeChannel]);
+  }, [myUserId, myDeviceId, deleteRoom, flushPendingOfflineSnippets, setupRealtimeChannel]);
 
   // ── URL Parameter Auto-Join ─────────────────────────────────────────────
   const hasAutoJoinedRef = useRef(false);
@@ -675,7 +911,7 @@ export default function App() {
       handleUpdateUserName('Host-' + Math.random().toString(36).slice(2, 6).toUpperCase());
     }
     const newRoomId = generateRoomId();
-    try { localStorage.setItem('syncpad_creator_' + newRoomId, myUserId); } catch { /* ignore */ }
+    try { localStorage.setItem('syncpad_creator_' + newRoomId, myDeviceId); } catch { /* ignore */ }
     setIsCreator(true);
     joinRoomRealtime(newRoomId, undefined, keep24h, true);
   };
@@ -684,7 +920,7 @@ export default function App() {
     if (!userName.trim()) {
       handleUpdateUserName('Host-' + Math.random().toString(36).slice(2, 6).toUpperCase());
     }
-    try { localStorage.setItem('syncpad_creator_' + customCode, myUserId); } catch { /* ignore */ }
+    try { localStorage.setItem('syncpad_creator_' + customCode, myDeviceId); } catch { /* ignore */ }
     setIsCreator(true);
     joinRoomRealtime(customCode, undefined, keep24h, true);
   };
@@ -705,12 +941,16 @@ export default function App() {
       clearTimeout(desertionTimerRef.current);
       desertionTimerRef.current = null;
     }
+    if (httpFallbackCleanupRef.current) {
+      httpFallbackCleanupRef.current();
+      httpFallbackCleanupRef.current = null;
+    }
     if (channelRef.current) {
       await supabase.removeChannel(channelRef.current);
       channelRef.current = null;
     }
     if (p2pServiceRef.current) {
-      p2pServiceRef.current.cleanup();
+      p2pServiceRef.current.resetSession();
     }
     setIsLocked(false);
     setIsCreator(false);
@@ -876,20 +1116,22 @@ export default function App() {
     toast.success('File deleted');
   };
 
+  const primaryRemotePeerId = participants.find((p) => !p.isMe)?.userId;
+
   const handleSendP2PFile = async (file: File) => {
     if (!p2pServiceRef.current) return;
-    if (userCount <= 1) {
+    if (userCount <= 1 && !primaryRemotePeerId) {
       toast('Connect another peer in this room to stream directly', { icon: '⚡' });
       return;
     }
     toast(`Streaming ${file.name} directly via P2P…`, { icon: '⚡' });
-    await p2pServiceRef.current.sendFile(file);
+    await p2pServiceRef.current.sendFile(file, primaryRemotePeerId);
     updateLastActivity(true);
   };
 
   const handleSendP2PFiles = async (fileList: FileList | File[]) => {
     if (!p2pServiceRef.current) return;
-    if (userCount <= 1) {
+    if (userCount <= 1 && !primaryRemotePeerId) {
       toast('Connect another peer in this room to stream directly', { icon: '⚡' });
       return;
     }
@@ -900,8 +1142,18 @@ export default function App() {
     } else {
       toast(`Streaming ${files.length} files directly via P2P…`, { icon: '⚡' });
     }
-    await p2pServiceRef.current.sendFiles(files);
+    await p2pServiceRef.current.sendFiles(files, primaryRemotePeerId);
     updateLastActivity(true);
+  };
+
+  const handleReconnectP2P = () => {
+    if (!p2pServiceRef.current) return;
+    if (userCount <= 1 && !primaryRemotePeerId) {
+      toast('Connect another peer in this room first', { icon: '⚡' });
+      return;
+    }
+    toast('Establishing direct P2P tunnel…', { icon: '⚡' });
+    p2pServiceRef.current.reconnect(primaryRemotePeerId);
   };
 
   const handleCancelP2PTransfer = (transferId: string) => {
@@ -1035,6 +1287,7 @@ export default function App() {
                 onCancelP2PTransfer={handleCancelP2PTransfer}
                 onClearP2PTransfer={handleClearP2PTransfer}
                 onClearAllCompletedP2P={handleClearAllCompletedP2P}
+                onReconnectP2P={handleReconnectP2P}
                 onCancelUpload={handleCancelUpload}
                 onDeleteFile={handleDeleteFile}
                 onPreviewFile={setPreviewFile}

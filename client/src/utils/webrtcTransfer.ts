@@ -6,17 +6,39 @@ import { playSuccessChime, triggerHapticSuccess, wakeLock } from './feedback';
 export const CHUNK_SIZE = 64 * 1024; // 64 KiB atomic SCTP chunk (Zero fragmentation)
 const BUFFERED_LOW_THRESHOLD = 128 * 1024; // 128 KiB native threshold
 const MAX_BUFFERED_AMOUNT = 384 * 1024; // 384 KiB high-water mark for kernel backpressure
-const CONNECTION_TIMEOUT_MS = 15000; // 15 seconds watchdog
+const CONNECTION_TIMEOUT_MS = 25000; // 25 seconds watchdog for STUN/TURN mobile links
+const OFFER_RETRY_DELAYS_MS = [3500, 9000]; // Recover missed broadcast offers automatically
 const PING_INTERVAL_MS = 4000; // 4 second latency heartbeat
 
-export const DEFAULT_RTC_CONFIG: RTCConfiguration = {
-  iceServers: [
+function buildDefaultRtcConfig(): RTCConfiguration {
+  const iceServers: RTCIceServer[] = [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun2.l.google.com:19302' },
+    { urls: 'stun:stun3.l.google.com:19302' },
     { urls: 'stun:stun.cloudflare.com:3478' },
-  ],
-  iceCandidatePoolSize: 10,
-};
+    { urls: 'stun:stun.relay.metered.ca:80' },
+  ];
+
+  // Optional user-supplied TURN server via Vite env (zero external coupling when unset)
+  const turnUrl = typeof import.meta !== 'undefined' ? import.meta.env?.VITE_TURN_URL : undefined;
+  const turnUser = typeof import.meta !== 'undefined' ? import.meta.env?.VITE_TURN_USERNAME : undefined;
+  const turnPass = typeof import.meta !== 'undefined' ? import.meta.env?.VITE_TURN_CREDENTIAL : undefined;
+  if (turnUrl && turnUser && turnPass) {
+    iceServers.push({
+      urls: turnUrl,
+      username: turnUser,
+      credential: turnPass,
+    });
+  }
+
+  return {
+    iceServers,
+    iceCandidatePoolSize: 10,
+  };
+}
+
+export const DEFAULT_RTC_CONFIG: RTCConfiguration = buildDefaultRtcConfig();
 
 interface QueuedSendItem {
   transferId: string;
@@ -44,6 +66,13 @@ export class WebRTCTransferService {
   private controlDC: RTCDataChannel | null = null; // Label: 'sp_ctrl' (JSON)
   private streamDC: RTCDataChannel | null = null; // Label: 'sp_data' (Raw Binary)
 
+  // Perfect Negotiation State
+  private isMakingOffer = false;
+  private ignoreIncomingOffer = false;
+  private activeRemotePeerId: string | undefined = undefined;
+  private activeOfferTransferId: string | undefined = undefined;
+  private offerRetryTimers: ReturnType<typeof setTimeout>[] = [];
+
   // Tunnel state and observability
   private tunnelState: P2PTunnelState = {
     status: 'disconnected',
@@ -57,6 +86,7 @@ export class WebRTCTransferService {
   private activeIncomingTransferId: string | null = null;
   private activeIncomingMeta: IncomingMeta | null = null;
   private activeIncomingWriter: P2PStreamWriter | null = null;
+  private incomingWriteChain: Promise<void> = Promise.resolve();
   private activeIncomingBytes = 0;
   private activeIncomingLastTime = 0;
   private activeIncomingBytesSinceLast = 0;
@@ -124,25 +154,55 @@ export class WebRTCTransferService {
     }
   }
 
-  // ── Pre-Warming: Zero-Latency Connection Setup ─────────────────────────────
+  private isPolitePeer(remotePeerId?: string): boolean {
+    if (!remotePeerId) return true;
+    return this.myUserId > remotePeerId;
+  }
+
+  // ── Pre-Warming & Explicit Reconnect ───────────────────────────────────────
   /**
    * Pre-warms the WebRTC direct tunnel when peers enter a room.
    * Uses deterministic initiator resolution to avoid glare collisions.
    */
   public prewarm(targetUserId?: string): void {
-    if (this.tunnelState.status === 'connected' || this.isConnectingPipe) return;
-    if (this.persistentPC && this.persistentPC.connectionState === 'connected') return;
+    if (
+      this.persistentPC &&
+      this.persistentPC.connectionState === 'connected' &&
+      this.controlDC?.readyState === 'open' &&
+      this.streamDC?.readyState === 'open' &&
+      (!targetUserId || this.activeRemotePeerId === targetUserId)
+    ) {
+      return;
+    }
+    if (this.isConnectingPipe) return;
 
-    // Deterministic Initiator Rule: alphabetically smaller userId initiates offer
+    // Deterministic Initiator Rule: lexicographically lower userId initiates prewarm offer
     if (targetUserId && this.myUserId > targetUserId) {
-      // Passive receiver: wait for peer's incoming offer
       return;
     }
 
     const dummyTransferId = 'prewarm_' + Date.now();
     this.isConnectingPipe = true;
+    this.activeRemotePeerId = targetUserId;
     this.updateTunnelState({ status: 'connecting', remotePeerId: targetUserId });
     this.establishDualChannelPipe(dummyTransferId, targetUserId);
+  }
+
+  /**
+   * Manually forces a fresh P2P handshake (e.g. after switching WiFi/mobile networks).
+   */
+  public reconnect(targetUserId?: string): void {
+    this.clearAllConnectionTimeouts();
+    this.clearOfferRetries();
+    this.isConnectingPipe = false;
+    this.isMakingOffer = false;
+    this.closeActivePipe();
+
+    const transferId = 'prewarm_' + Date.now();
+    this.isConnectingPipe = true;
+    this.activeRemotePeerId = targetUserId;
+    this.updateTunnelState({ status: 'connecting', remotePeerId: targetUserId, latencyMs: null });
+    this.establishDualChannelPipe(transferId, targetUserId);
   }
 
   // ── Transfers Subscription ────────────────────────────────────────────────
@@ -182,9 +242,26 @@ export class WebRTCTransferService {
     }
   }
 
+  private clearAllConnectionTimeouts(): void {
+    this.connectionTimeouts.forEach((t) => clearTimeout(t));
+    this.connectionTimeouts.clear();
+  }
+
+  private clearOfferRetries(): void {
+    this.offerRetryTimers.forEach((t) => clearTimeout(t));
+    this.offerRetryTimers = [];
+  }
+
   private closeActivePipe(): void {
+    this.clearOfferRetries();
+    this.stopHeartbeat();
+    this.activeOfferTransferId = undefined;
+
     if (this.controlDC) {
       try {
+        this.controlDC.onopen = null;
+        this.controlDC.onmessage = null;
+        this.controlDC.onclose = null;
         this.controlDC.close();
       } catch {
         // Ignored
@@ -193,6 +270,9 @@ export class WebRTCTransferService {
     }
     if (this.streamDC) {
       try {
+        this.streamDC.onopen = null;
+        this.streamDC.onmessage = null;
+        this.streamDC.onclose = null;
         this.streamDC.close();
       } catch {
         // Ignored
@@ -201,6 +281,10 @@ export class WebRTCTransferService {
     }
     if (this.persistentPC) {
       try {
+        this.persistentPC.onicecandidate = null;
+        this.persistentPC.onconnectionstatechange = null;
+        this.persistentPC.oniceconnectionstatechange = null;
+        this.persistentPC.ondatachannel = null;
         this.persistentPC.close();
       } catch {
         // Ignored
@@ -209,17 +293,26 @@ export class WebRTCTransferService {
     }
   }
 
-  private async flushPendingCandidates(transferId: string, pc: RTCPeerConnection): Promise<void> {
-    const buffered = this.pendingCandidates.get(transferId);
-    if (buffered && buffered.length > 0) {
-      for (const cand of buffered) {
-        try {
-          await pc.addIceCandidate(new RTCIceCandidate(cand));
-        } catch (e) {
-          console.warn('[WebRTC Candidate Notice]', e);
+  private async flushPendingCandidates(transferId: string, pc: RTCPeerConnection, fromUserId?: string): Promise<void> {
+    const keysToCheck = [transferId];
+    if (fromUserId) {
+      keysToCheck.push(`peer_${fromUserId}`);
+    }
+
+    for (const key of keysToCheck) {
+      const buffered = this.pendingCandidates.get(key);
+      if (buffered && buffered.length > 0) {
+        for (const cand of buffered) {
+          try {
+            await pc.addIceCandidate(new RTCIceCandidate(cand));
+          } catch (e) {
+            if (!this.ignoreIncomingOffer) {
+              console.warn('[WebRTC Candidate Notice]', e);
+            }
+          }
         }
+        this.pendingCandidates.delete(key);
       }
-      this.pendingCandidates.delete(transferId);
     }
   }
 
@@ -291,9 +384,11 @@ export class WebRTCTransferService {
     // Otherwise establish dual-channel pipe if not connecting
     if (!this.isConnectingPipe) {
       this.isConnectingPipe = true;
+      const targetPeer = nextItem.targetUserId || this.activeRemotePeerId;
+      this.activeRemotePeerId = targetPeer;
       this.updateTransfer(nextItem.transferId, { status: 'connecting' });
-      this.updateTunnelState({ status: 'connecting', remotePeerId: nextItem.targetUserId });
-      await this.establishDualChannelPipe(nextItem.transferId, nextItem.targetUserId);
+      this.updateTunnelState({ status: 'connecting', remotePeerId: targetPeer });
+      await this.establishDualChannelPipe(nextItem.transferId, targetPeer);
     }
   }
 
@@ -311,32 +406,42 @@ export class WebRTCTransferService {
       return;
     }
 
-    const timeout = setTimeout(() => {
-      if (this.isConnectingPipe) {
-        this.clearConnectionTimeout(transferId);
-        this.isConnectingPipe = false;
-        this.closeActivePipe();
-        this.updateTunnelState({ status: 'disconnected' });
+    this.clearAllConnectionTimeouts();
+    this.clearOfferRetries();
+    this.activeOfferTransferId = transferId;
 
+    const timeout = setTimeout(() => {
+      if (this.isConnectingPipe && this.activeOfferTransferId === transferId) {
+        this.clearAllConnectionTimeouts();
+        this.clearOfferRetries();
+        this.isConnectingPipe = false;
+        this.isMakingOffer = false;
+        this.closeActivePipe();
+        this.updateTunnelState({ status: 'disconnected', latencyMs: null });
+
+        console.warn('[WebRTC Tunnel] Peer connection handshake timed out');
         if (!transferId.startsWith('prewarm_')) {
-          console.warn('[WebRTC Tunnel] Peer connection handshake timed out');
           this.updateTransfer(transferId, {
             status: 'failed',
-            error: 'Connection timed out. Ensure peer is online in the room.',
+            error: 'Connection timed out. Tap Retry or ensure peer has this room open.',
           });
-          this.sendQueue.shift();
-          this.processNextInSendQueue();
+          if (this.sendQueue[0]?.transferId === transferId) {
+            this.sendQueue.shift();
+          }
         }
+        // Kick sendQueue regardless of whether prewarm or real transfer timed out
+        this.processNextInSendQueue();
       }
     }, CONNECTION_TIMEOUT_MS);
     this.connectionTimeouts.set(transferId, timeout);
 
     try {
+      this.isMakingOffer = true;
       const pc = new RTCPeerConnection(DEFAULT_RTC_CONFIG);
       this.persistentPC = pc;
 
       pc.onicecandidate = (event) => {
-        if (event.candidate && this.signalSender) {
+        if (event.candidate && this.signalSender && this.persistentPC === pc) {
           this.signalSender({
             type: 'candidate',
             transferId,
@@ -348,9 +453,30 @@ export class WebRTCTransferService {
       };
 
       pc.onconnectionstatechange = () => {
+        if (this.persistentPC !== pc) return;
         if (pc.connectionState === 'connected') {
+          this.isConnectingPipe = false;
+          this.clearAllConnectionTimeouts();
+          this.clearOfferRetries();
           this.updateTunnelState({ status: 'connected', remotePeerId: targetUserId });
-        } else if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+        } else if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+          const wasConnecting = this.isConnectingPipe;
+          this.isConnectingPipe = false;
+          this.clearAllConnectionTimeouts();
+          this.clearOfferRetries();
+          this.updateTunnelState({ status: 'disconnected', latencyMs: null });
+          this.stopHeartbeat();
+          if (wasConnecting && !transferId.startsWith('prewarm_')) {
+            this.updateTransfer(transferId, {
+              status: 'failed',
+              error: 'NAT traversal failed. Ensure peers are reachable.',
+            });
+            if (this.sendQueue[0]?.transferId === transferId) {
+              this.sendQueue.shift();
+            }
+          }
+          this.processNextInSendQueue();
+        } else if (pc.connectionState === 'disconnected') {
           this.updateTunnelState({ status: 'disconnected', latencyMs: null });
           this.stopHeartbeat();
         }
@@ -369,15 +495,19 @@ export class WebRTCTransferService {
       this.wireStreamChannel(streamDC, transferId);
 
       const offer = await pc.createOffer();
+      // Abort if glare/cleanup happened mid-await
+      if (this.persistentPC !== pc) return;
       await pc.setLocalDescription(offer);
 
-      if (this.signalSender) {
+      const sendOfferBroadcast = () => {
+        if (!this.signalSender || this.persistentPC !== pc) return;
+        const currentSdp = pc.localDescription || offer;
         this.signalSender({
           type: 'offer',
           transferId,
           fromUserId: this.myUserId,
           toUserId: targetUserId,
-          sdp: offer,
+          sdp: { type: currentSdp.type, sdp: currentSdp.sdp },
           fileMeta: {
             id: transferId,
             name: this.sendQueue[0]?.file.name || 'stream',
@@ -386,31 +516,51 @@ export class WebRTCTransferService {
             totalChunks: 0,
           },
         });
+      };
+
+      sendOfferBroadcast();
+
+      // Auto-retry offer with gathered ICE candidates baked into SDP if answer hasn't arrived
+      for (const delayMs of OFFER_RETRY_DELAYS_MS) {
+        const retryTimer = setTimeout(() => {
+          if (this.persistentPC === pc && pc.signalingState === 'have-local-offer') {
+            sendOfferBroadcast();
+          }
+        }, delayMs);
+        this.offerRetryTimers.push(retryTimer);
       }
     } catch (err) {
-      this.clearConnectionTimeout(transferId);
+      this.clearAllConnectionTimeouts();
+      this.clearOfferRetries();
       this.isConnectingPipe = false;
       this.closeActivePipe();
       this.updateTunnelState({ status: 'disconnected' });
       if (!transferId.startsWith('prewarm_')) {
         const msg = err instanceof Error ? err.message : 'WebRTC initialization failed';
         this.updateTransfer(transferId, { status: 'failed', error: msg });
-        this.sendQueue.shift();
-        this.processNextInSendQueue();
+        if (this.sendQueue[0]?.transferId === transferId) {
+          this.sendQueue.shift();
+        }
       }
+      this.processNextInSendQueue();
+    } finally {
+      this.isMakingOffer = false;
     }
   }
 
   // ── Channel Event Handlers ────────────────────────────────────────────────
   private wireControlChannel(dc: RTCDataChannel, transferId: string): void {
     dc.onopen = () => {
+      if (this.controlDC !== dc) return;
       this.clearConnectionTimeout(transferId);
-      this.isConnectingPipe = false;
-      this.updateTunnelState({ status: 'connected' });
+      this.clearOfferRetries();
+      this.updateTunnelState({ status: 'connected', remotePeerId: this.activeRemotePeerId });
       this.startHeartbeat();
 
-      // If stream channel is also ready, start queued transfers
+      // If stream channel is also ready, release connecting lock & start queued transfers
       if (this.streamDC && this.streamDC.readyState === 'open') {
+        this.clearAllConnectionTimeouts();
+        this.isConnectingPipe = false;
         this.processNextInSendQueue();
       }
     };
@@ -424,6 +574,7 @@ export class WebRTCTransferService {
     dc.onclose = () => {
       if (this.controlDC === dc) {
         this.controlDC = null;
+        this.isConnectingPipe = false;
         this.updateTunnelState({ status: 'disconnected', latencyMs: null });
         this.stopHeartbeat();
       }
@@ -432,10 +583,14 @@ export class WebRTCTransferService {
 
   private wireStreamChannel(dc: RTCDataChannel, transferId: string): void {
     dc.onopen = () => {
+      if (this.streamDC !== dc) return;
       this.clearConnectionTimeout(transferId);
-      this.isConnectingPipe = false;
+      this.clearOfferRetries();
 
       if (this.controlDC && this.controlDC.readyState === 'open') {
+        this.clearAllConnectionTimeouts();
+        this.isConnectingPipe = false;
+        this.updateTunnelState({ status: 'connected', remotePeerId: this.activeRemotePeerId });
         this.processNextInSendQueue();
       }
     };
@@ -453,7 +608,7 @@ export class WebRTCTransferService {
     };
   }
 
-  // ── Signaling Handler ─────────────────────────────────────────────────────
+  // ── Signaling Handler (Perfect Negotiation + Fallback Discovery) ──────────
   public async handleSignal(signal: WebRTCSignalPayload): Promise<void> {
     if (signal.fromUserId === this.myUserId) return;
     if (signal.toUserId && signal.toUserId !== this.myUserId) return;
@@ -461,6 +616,29 @@ export class WebRTCTransferService {
     const { type, transferId, sdp, candidate } = signal;
 
     if (type === 'peer-ready') {
+      const isAlreadyConnectedToPeer =
+        this.persistentPC?.connectionState === 'connected' &&
+        this.controlDC?.readyState === 'open' &&
+        this.streamDC?.readyState === 'open' &&
+        this.activeRemotePeerId === signal.fromUserId;
+
+      if (this.myUserId < signal.fromUserId) {
+        if (!isAlreadyConnectedToPeer && !this.isConnectingPipe) {
+          this.prewarm(signal.fromUserId);
+        }
+      } else if (!isAlreadyConnectedToPeer && this.signalSender) {
+        // Polite/higher-ID peer acknowledges presence so lower-ID peer knows broadcast channel is subscribed
+        this.signalSender({
+          type: 'peer-ack',
+          fromUserId: this.myUserId,
+          toUserId: signal.fromUserId,
+          userName: this.senderName,
+        });
+      }
+      return;
+    }
+
+    if (type === 'peer-ack') {
       if (this.myUserId < signal.fromUserId && this.tunnelState.status !== 'connected' && !this.isConnectingPipe) {
         this.prewarm(signal.fromUserId);
       }
@@ -479,14 +657,20 @@ export class WebRTCTransferService {
 
     if (type === 'answer' && sdp) {
       const pc = this.persistentPC;
-      if (pc && pc.signalingState !== 'stable') {
-        await pc.setRemoteDescription(new RTCSessionDescription(sdp));
-        if (transferId) await this.flushPendingCandidates(transferId, pc);
+      if (pc && pc.signalingState === 'have-local-offer') {
+        try {
+          await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+          this.clearOfferRetries();
+          await this.flushPendingCandidates(transferId || this.activeOfferTransferId || '', pc, signal.fromUserId);
+        } catch (err) {
+          console.warn('[WebRTC Answer Notice]', err);
+        }
       }
       return;
     }
 
     if (type === 'candidate' && candidate) {
+      if (this.ignoreIncomingOffer) return;
       const pc = this.persistentPC;
       if (pc && pc.remoteDescription) {
         try {
@@ -494,10 +678,11 @@ export class WebRTCTransferService {
         } catch (e) {
           console.warn('[WebRTC Candidate Notice]', e);
         }
-      } else if (transferId) {
-        const list = this.pendingCandidates.get(transferId) || [];
+      } else {
+        const bufferKey = transferId || `peer_${signal.fromUserId}`;
+        const list = this.pendingCandidates.get(bufferKey) || [];
         list.push(candidate);
-        this.pendingCandidates.set(transferId, list);
+        this.pendingCandidates.set(bufferKey, list);
       }
     }
   }
@@ -507,14 +692,65 @@ export class WebRTCTransferService {
     const { sdp, fromUserId } = signal;
     if (!sdp) return;
 
+    // Duplicate retry guard: if we already answered this exact active offer transferId cleanly, skip tearing down live/connecting pipe unless failed
+    if (
+      this.activeOfferTransferId === transferId &&
+      this.activeRemotePeerId === fromUserId &&
+      this.persistentPC &&
+      (this.persistentPC.connectionState === 'connected' || this.persistentPC.connectionState === 'connecting')
+    ) {
+      return;
+    }
+
+    const existingPC = this.persistentPC;
+    const offerCollision =
+      this.isMakingOffer ||
+      Boolean(
+        existingPC &&
+          existingPC.signalingState === 'have-local-offer' &&
+          existingPC.connectionState !== 'failed' &&
+          existingPC.connectionState !== 'closed'
+      );
+
+    const polite = this.isPolitePeer(fromUserId);
+    this.ignoreIncomingOffer = !polite && offerCollision;
+
+    if (this.ignoreIncomingOffer) {
+      // Impolite peer retains its active offer; polite remote peer yields cleanly
+      return;
+    }
+
+    // Clear all competing timers cleanly before accepting the incoming offer
+    this.clearAllConnectionTimeouts();
+    this.clearOfferRetries();
+    this.isConnectingPipe = false;
+    this.isMakingOffer = false;
     this.closeActivePipe();
+
+    this.activeRemotePeerId = fromUserId;
+    this.activeOfferTransferId = transferId;
+    this.updateTunnelState({ status: 'connecting', remotePeerId: fromUserId });
+
+    const responderTimeout = setTimeout(() => {
+      if (
+        this.activeOfferTransferId === transferId &&
+        this.tunnelState.status === 'connecting' &&
+        (!this.controlDC || this.controlDC.readyState !== 'open')
+      ) {
+        this.clearConnectionTimeout(transferId);
+        this.closeActivePipe();
+        this.updateTunnelState({ status: 'disconnected', latencyMs: null });
+        this.processNextInSendQueue();
+      }
+    }, CONNECTION_TIMEOUT_MS);
+    this.connectionTimeouts.set(transferId, responderTimeout);
 
     try {
       const pc = new RTCPeerConnection(DEFAULT_RTC_CONFIG);
       this.persistentPC = pc;
 
       pc.onicecandidate = (event) => {
-        if (event.candidate && this.signalSender) {
+        if (event.candidate && this.signalSender && this.persistentPC === pc) {
           this.signalSender({
             type: 'candidate',
             transferId,
@@ -526,9 +762,12 @@ export class WebRTCTransferService {
       };
 
       pc.onconnectionstatechange = () => {
+        if (this.persistentPC !== pc) return;
         if (pc.connectionState === 'connected') {
+          this.clearConnectionTimeout(transferId);
           this.updateTunnelState({ status: 'connected', remotePeerId: fromUserId });
         } else if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+          this.clearConnectionTimeout(transferId);
           this.updateTunnelState({ status: 'disconnected', latencyMs: null });
           this.stopHeartbeat();
         }
@@ -548,22 +787,27 @@ export class WebRTCTransferService {
       };
 
       await pc.setRemoteDescription(new RTCSessionDescription(sdp));
-      await this.flushPendingCandidates(transferId, pc);
+      if (this.persistentPC !== pc) return;
+      await this.flushPendingCandidates(transferId, pc, fromUserId);
 
       const answer = await pc.createAnswer();
+      if (this.persistentPC !== pc) return;
       await pc.setLocalDescription(answer);
 
       if (this.signalSender) {
+        const localDesc = pc.localDescription || answer;
         this.signalSender({
           type: 'answer',
           transferId,
           fromUserId: this.myUserId,
           toUserId: fromUserId,
-          sdp: answer,
+          sdp: { type: localDesc.type, sdp: localDesc.sdp },
         });
       }
     } catch (err) {
+      this.clearConnectionTimeout(transferId);
       console.warn('[WebRTC Receiver Offer Error]', err);
+      this.updateTunnelState({ status: 'disconnected', latencyMs: null });
     }
   }
 
@@ -586,7 +830,7 @@ export class WebRTCTransferService {
         return;
       }
 
-      // File Header: Start OPFS Disk Stream
+      // File Header: Start OPFS Disk Stream synchronously chained so leading chunks never drop
       if (msg.type === 'file-header') {
         const { id, name, size, mimeType, senderName, senderId, timestamp } = msg;
         this.activeIncomingTransferId = id;
@@ -594,12 +838,18 @@ export class WebRTCTransferService {
         this.activeIncomingBytes = 0;
         this.activeIncomingLastTime = Date.now();
         this.activeIncomingBytesSinceLast = 0;
+        this.activeIncomingWriter = null;
 
-        // Acquire mobile screen wake lock
         wakeLock.retain();
 
-        // Create zero-RAM OPFS disk stream writer
-        this.activeIncomingWriter = await createP2PStreamWriter(id, name, mimeType || 'application/octet-stream');
+        // Synchronously anchor the sequential write chain while OPFS handle initializes
+        this.incomingWriteChain = Promise.resolve().then(async () => {
+          this.activeIncomingWriter = await createP2PStreamWriter(
+            id,
+            name,
+            mimeType || 'application/octet-stream'
+          );
+        });
 
         const incomingTransfer: P2PTransfer = {
           id,
@@ -607,7 +857,7 @@ export class WebRTCTransferService {
           fileSize: size,
           fileType: mimeType || 'application/octet-stream',
           transferredBytes: 0,
-          progress: 0,
+          progress: size === 0 ? 100 : 0,
           speed: 0,
           status: 'transferring',
           direction: 'receive',
@@ -621,9 +871,9 @@ export class WebRTCTransferService {
         return;
       }
 
-      // File Complete: Finalize disk file & notify
+      // File Complete: Await pending disk writes, then finalize
       if (msg.type === 'file-complete') {
-        await this.finalizeIncomingTransfer();
+        await this.finalizeIncomingTransfer(msg.id);
         return;
       }
 
@@ -637,36 +887,46 @@ export class WebRTCTransferService {
     }
   }
 
-  private async handleIncomingBinaryChunk(chunk: ArrayBuffer): Promise<void> {
-    if (!this.activeIncomingWriter || !this.activeIncomingMeta) return;
+  private handleIncomingBinaryChunk(chunk: ArrayBuffer): void {
+    if (!this.activeIncomingMeta) return;
 
-    await this.activeIncomingWriter.write(chunk);
+    this.incomingWriteChain = this.incomingWriteChain.then(async () => {
+      if (!this.activeIncomingWriter || !this.activeIncomingMeta) return;
 
-    this.activeIncomingBytes += chunk.byteLength;
-    this.activeIncomingBytesSinceLast += chunk.byteLength;
+      await this.activeIncomingWriter.write(chunk);
 
-    const now = Date.now();
-    const elapsed = (now - this.activeIncomingLastTime) / 1000;
-    let speed = 0;
-    if (elapsed > 0.25) {
-      speed = Math.round(this.activeIncomingBytesSinceLast / elapsed);
-      this.activeIncomingLastTime = now;
-      this.activeIncomingBytesSinceLast = 0;
-    }
+      this.activeIncomingBytes += chunk.byteLength;
+      this.activeIncomingBytesSinceLast += chunk.byteLength;
 
-    const { id, size } = this.activeIncomingMeta;
-    const progress = Math.min(100, Math.round((this.activeIncomingBytes / size) * 100));
-    const etaSeconds = speed > 0 ? Math.ceil((size - this.activeIncomingBytes) / speed) : undefined;
+      const now = Date.now();
+      const elapsed = (now - this.activeIncomingLastTime) / 1000;
+      let speed = 0;
+      if (elapsed > 0.25) {
+        speed = Math.round(this.activeIncomingBytesSinceLast / elapsed);
+        this.activeIncomingLastTime = now;
+        this.activeIncomingBytesSinceLast = 0;
+      }
 
-    this.updateTransfer(id, {
-      transferredBytes: this.activeIncomingBytes,
-      progress,
-      speed,
-      etaSeconds,
+      const { id, size } = this.activeIncomingMeta;
+      const progress = size > 0 ? Math.min(100, Math.round((this.activeIncomingBytes / size) * 100)) : 100;
+      const etaSeconds = speed > 0 ? Math.ceil((size - this.activeIncomingBytes) / speed) : undefined;
+
+      this.updateTransfer(id, {
+        transferredBytes: this.activeIncomingBytes,
+        progress,
+        speed,
+        etaSeconds,
+      });
     });
   }
 
-  private async finalizeIncomingTransfer(): Promise<void> {
+  private async finalizeIncomingTransfer(_expectedId?: string): Promise<void> {
+    try {
+      await this.incomingWriteChain;
+    } catch {
+      // Handled below if writer missing
+    }
+
     if (!this.activeIncomingWriter || !this.activeIncomingMeta) return;
 
     const { id, size, mimeType, senderName, senderId, timestamp } = this.activeIncomingMeta;
@@ -689,7 +949,6 @@ export class WebRTCTransferService {
         senderId: senderId,
       });
 
-      // Feedback: synthesized audio chime & mobile haptic pulse
       playSuccessChime();
       triggerHapticSuccess();
     } catch (err) {
@@ -704,6 +963,32 @@ export class WebRTCTransferService {
   }
 
   // ── High-Speed Dual-Channel Streaming Loop ────────────────────────────────
+  private async waitForBufferDrain(stream: RTCDataChannel, transferId: string): Promise<boolean> {
+    if (stream.bufferedAmount <= MAX_BUFFERED_AMOUNT) return true;
+
+    return new Promise<boolean>((resolve) => {
+      let resolved = false;
+      const finish = (ok: boolean) => {
+        if (resolved) return;
+        resolved = true;
+        clearInterval(pollTimer);
+        stream.onbufferedamountlow = null;
+        resolve(ok);
+      };
+
+      stream.onbufferedamountlow = () => finish(true);
+
+      // Guard against dropped onbufferedamountlow events or channel closes on mobile Safari/Chrome
+      const pollTimer = setInterval(() => {
+        if (this.abortedTransfers.has(transferId) || stream.readyState !== 'open') {
+          finish(false);
+        } else if (stream.bufferedAmount <= BUFFERED_LOW_THRESHOLD) {
+          finish(true);
+        }
+      }, 120);
+    });
+  }
+
   private async streamFileOverDualChannel(transferId: string, file: File): Promise<void> {
     const ctrl = this.controlDC;
     const stream = this.streamDC;
@@ -744,50 +1029,62 @@ export class WebRTCTransferService {
     let lastTime = Date.now();
     let bytesSinceLast = 0;
 
-    // 2. Stream binary data in 64 KiB chunks with native kernel backpressure
-    while (offset < file.size) {
-      if (this.abortedTransfers.has(transferId)) {
-        wakeLock.release();
-        return;
-      }
+    // 2. Stream binary data in 64 KiB chunks with safe backpressure
+    try {
+      while (offset < file.size) {
+        if (this.abortedTransfers.has(transferId)) {
+          return;
+        }
+        if (stream.readyState !== 'open') {
+          throw new Error('P2P connection closed during transfer');
+        }
 
-      // Check native socket buffer: wait for kernel to drain
-      if (stream.bufferedAmount > MAX_BUFFERED_AMOUNT) {
-        await new Promise<void>((resolve) => {
-          stream.onbufferedamountlow = () => {
-            stream.onbufferedamountlow = null;
-            resolve();
-          };
+        if (stream.bufferedAmount > MAX_BUFFERED_AMOUNT) {
+          const ok = await this.waitForBufferDrain(stream, transferId);
+          if (!ok || this.abortedTransfers.has(transferId)) {
+            if (this.abortedTransfers.has(transferId)) return;
+            throw new Error('Peer disconnected during transfer');
+          }
+        }
+
+        const chunkEnd = Math.min(offset + CHUNK_SIZE, file.size);
+        const chunkSlice = file.slice(offset, chunkEnd);
+        const chunkBuffer = await chunkSlice.arrayBuffer();
+
+        if (stream.readyState !== 'open') {
+          throw new Error('P2P stream closed while sending');
+        }
+        stream.send(chunkBuffer);
+
+        offset += chunkBuffer.byteLength;
+        bytesSinceLast += chunkBuffer.byteLength;
+
+        const now = Date.now();
+        const elapsed = (now - lastTime) / 1000;
+        let speed = 0;
+        if (elapsed > 0.25) {
+          speed = Math.round(bytesSinceLast / elapsed);
+          lastTime = now;
+          bytesSinceLast = 0;
+        }
+
+        const progress = file.size > 0 ? Math.min(100, Math.round((offset / file.size) * 100)) : 100;
+        const etaSeconds = speed > 0 ? Math.ceil((file.size - offset) / speed) : undefined;
+
+        this.updateTransfer(transferId, {
+          transferredBytes: offset,
+          progress,
+          speed,
+          etaSeconds,
         });
       }
-
-      const chunkEnd = Math.min(offset + CHUNK_SIZE, file.size);
-      const chunkSlice = file.slice(offset, chunkEnd);
-      const chunkBuffer = await chunkSlice.arrayBuffer();
-
-      stream.send(chunkBuffer);
-
-      offset += chunkBuffer.byteLength;
-      bytesSinceLast += chunkBuffer.byteLength;
-
-      const now = Date.now();
-      const elapsed = (now - lastTime) / 1000;
-      let speed = 0;
-      if (elapsed > 0.25) {
-        speed = Math.round(bytesSinceLast / elapsed);
-        lastTime = now;
-        bytesSinceLast = 0;
-      }
-
-      const progress = Math.min(100, Math.round((offset / file.size) * 100));
-      const etaSeconds = speed > 0 ? Math.ceil((file.size - offset) / speed) : undefined;
-
-      this.updateTransfer(transferId, {
-        transferredBytes: offset,
-        progress,
-        speed,
-        etaSeconds,
-      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Stream interrupted';
+      this.updateTransfer(transferId, { status: 'failed', error: msg });
+      this.activeSenderTransferId = null;
+      wakeLock.release();
+      setTimeout(() => this.processNextInSendQueue(), 15);
+      return;
     }
 
     // 3. Send Complete Control Frame
@@ -891,13 +1188,24 @@ export class WebRTCTransferService {
     toClear.forEach((id) => this.clearTransfer(id));
   }
 
-  public cleanup(): void {
+  /**
+   * Resets active pipe and transfers when leaving a room, keeping UI subscribers attached.
+   */
+  public resetSession(): void {
     this.stopHeartbeat();
-    this.connectionTimeouts.forEach((t) => clearTimeout(t));
-    this.connectionTimeouts.clear();
+    this.clearAllConnectionTimeouts();
+    this.clearOfferRetries();
     this.sendQueue = [];
     this.activeSenderTransferId = null;
     this.isConnectingPipe = false;
+    this.isMakingOffer = false;
+    this.activeRemotePeerId = undefined;
+    this.pendingCandidates.clear();
+    this.abortedTransfers.clear();
+    this.activeIncomingWriter = null;
+    this.activeIncomingMeta = null;
+    this.activeIncomingTransferId = null;
+    this.incomingWriteChain = Promise.resolve();
     this.closeActivePipe();
 
     this.transfers.forEach((t) => {
@@ -911,6 +1219,12 @@ export class WebRTCTransferService {
     });
 
     this.transfers.clear();
+    this.updateTunnelState({ status: 'disconnected', latencyMs: null, remotePeerId: undefined });
+    this.notify();
+  }
+
+  public cleanup(): void {
+    this.resetSession();
     this.tunnelListeners.clear();
     this.listeners.clear();
   }

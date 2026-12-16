@@ -151,5 +151,58 @@ describe('WebRTC P2P Direct Transfer Service', () => {
     service.prewarm(higherPeer);
     expect(establishSpy).toHaveBeenCalledTimes(1);
   });
+
+  it('replies with peer-ack when a peer with lower userId sends peer-ready', async () => {
+    const sentSignals: WebRTCSignalPayload[] = [];
+    service.setSignalSender((sig) => sentSignals.push(sig));
+    service.setSenderName('Bob');
+
+    await service.handleSignal({
+      type: 'peer-ready',
+      fromUserId: 'user_000aaa', // lexicographically lower than mockUserId ('user_abc123')
+    });
+
+    expect(sentSignals.some((s) => s.type === 'peer-ack' && s.toUserId === 'user_000aaa')).toBe(true);
+  });
+
+  it('buffers incoming ICE candidates keyed by fromUserId when transferId is omitted', async () => {
+    await service.handleSignal({
+      type: 'candidate',
+      fromUserId: 'remote_peer_xyz',
+      candidate: { candidate: 'candidate:1 1 UDP 2130706431 192.168.1.2 51000 typ host', sdpMid: '0', sdpMLineIndex: 0 },
+    });
+
+    // @ts-expect-error accessing private property for isolated unit test
+    const buffered = service.pendingCandidates.get('peer_remote_peer_xyz');
+    expect(buffered).toBeDefined();
+    expect(buffered?.length).toBe(1);
+  });
+
+  it('preserves React state subscribers across resetSession when leaving rooms', () => {
+    const transferListener = vi.fn();
+    const tunnelListener = vi.fn();
+    service.subscribe(transferListener);
+    service.subscribeTunnel(tunnelListener);
+
+    transferListener.mockClear();
+    tunnelListener.mockClear();
+
+    service.resetSession();
+
+    expect(transferListener).toHaveBeenCalledWith([]);
+    expect(tunnelListener).toHaveBeenCalledWith({
+      status: 'disconnected',
+      latencyMs: null,
+      remotePeerId: undefined,
+    });
+  });
+
+  it('rejects dead TEST-NET sinkhole IPs in DEFAULT_RTC_CONFIG', () => {
+    const urls = (DEFAULT_RTC_CONFIG.iceServers || []).flatMap((srv) =>
+      Array.isArray(srv.urls) ? srv.urls : [srv.urls]
+    );
+    expect(urls.some((u) => u.includes('openrelay.metered.ca'))).toBe(false);
+    expect(urls.some((u) => u.includes('stun.l.google.com'))).toBe(true);
+  });
 });
 

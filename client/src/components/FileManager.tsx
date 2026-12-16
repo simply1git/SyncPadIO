@@ -9,6 +9,7 @@ import {
   Trash2,
   Sparkles,
   QrCode,
+  RefreshCw,
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { FileCard } from './FileCard';
@@ -34,6 +35,7 @@ interface Props {
   onCancelP2PTransfer?: (transferId: string) => void;
   onClearP2PTransfer?: (transferId: string) => void;
   onClearAllCompletedP2P?: () => void;
+  onReconnectP2P?: () => void;
   onCancelUpload: (id: string) => void;
   onDeleteFile: (id: string, url: string) => void;
   onPreviewFile: (file: FileData) => void;
@@ -56,6 +58,7 @@ export function FileManager({
   onCancelP2PTransfer,
   onClearP2PTransfer,
   onClearAllCompletedP2P,
+  onReconnectP2P,
   onCancelUpload,
   onDeleteFile,
   onPreviewFile,
@@ -644,14 +647,42 @@ export function FileManager({
                       P2P Tunnel Active {p2pTunnelState.latencyMs !== null ? `(${p2pTunnelState.latencyMs}ms)` : '· Ready'}
                     </span>
                   ) : p2pTunnelState?.status === 'connecting' ? (
-                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-400 bg-amber-500/10 px-2 py-0.5 rounded-full border border-amber-500/20">
+                    <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-amber-400 bg-amber-500/10 px-2 py-0.5 rounded-full border border-amber-500/20">
                       <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
-                      Pre-warming Tunnel…
+                      <span>Pre-warming Tunnel…</span>
+                      {onReconnectP2P && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onReconnectP2P();
+                          }}
+                          className="ml-0.5 text-amber-300 hover:text-white transition-colors"
+                          title="Reset & retry P2P handshake"
+                          aria-label="Reset P2P handshake"
+                        >
+                          <RefreshCw size={10} />
+                        </button>
+                      )}
                     </span>
                   ) : userCount > 1 ? (
-                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-400">
+                    <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-emerald-400">
                       <span className="w-1.5 h-1.5 rounded-full bg-current animate-pulse" />
-                      Ready ({userCount - 1} peer{userCount - 1 > 1 ? 's' : ''} online)
+                      <span>Ready ({userCount - 1} peer{userCount - 1 > 1 ? 's' : ''} online)</span>
+                      {onReconnectP2P && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onReconnectP2P();
+                          }}
+                          className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded-full bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-[10px] font-semibold text-emerald-300 transition-colors cursor-pointer"
+                          title="Establish P2P tunnel now"
+                          aria-label="Connect P2P tunnel"
+                        >
+                          <RefreshCw size={9} /> Connect
+                        </button>
+                      )}
                     </span>
                   ) : (
                     <button
