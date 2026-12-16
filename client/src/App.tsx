@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { RealtimeChannel } from '@supabase/supabase-js';
 import { Toaster, toast } from 'react-hot-toast';
-import { supabase } from './supabaseClient';
+import { supabase, isProxyFallbackActive } from './supabaseClient';
 import { useRoomLifecycle, TWENTY_FOUR_HOURS_MS, DEFAULT_EPHEMERAL_TIMEOUT_MS } from './hooks/useRoomLifecycle';
 import { uploadFileToRoom, deleteFileFromRoom } from './utils/roomUtils';
 import { encryptText, getRoomKeyFromHash, setRoomKeyToHash } from './utils/crypto';
@@ -252,7 +252,10 @@ export default function App() {
       toast.success('Connection restored');
       if (roomId) {
         flushPendingOfflineSnippets(roomId);
-        if (channelRef.current) {
+        if (channelRef.current && !isProxyFallbackActive()) {
+          if (!supabase.realtime.isConnected()) {
+            supabase.realtime.connect();
+          }
           channelRef.current.subscribe();
         }
       }
@@ -390,6 +393,8 @@ export default function App() {
     let disposed = false;
     let pollInterval: ReturnType<typeof setInterval> | null = null;
     let beaconInterval: ReturnType<typeof setInterval> | null = null;
+    let mixedNetworkPollInterval: ReturnType<typeof setInterval> | null = null;
+    let wsFailureCount = 0;
 
     const runHttpPollCycle = async () => {
       if (disposed || !isJoinedRef.current || roomIdRef.current !== cleanId) return;
@@ -498,6 +503,14 @@ export default function App() {
       }, 12000);
     };
 
+    const stopBlockedWebSocketRetries = () => {
+      if (channelRef.current === ch) {
+        channelRef.current = null;
+      }
+      supabase.removeChannel(ch).catch(() => {});
+      supabase.realtime.disconnect().catch(() => {});
+    };
+
     const wsWatchdogTimer = setTimeout(() => {
       if (!disposed && ch.state !== 'joined') {
         activateHttpFallbackLoop();
@@ -509,6 +522,7 @@ export default function App() {
       clearTimeout(wsWatchdogTimer);
       if (pollInterval) clearInterval(pollInterval);
       if (beaconInterval) clearInterval(beaconInterval);
+      if (mixedNetworkPollInterval) clearInterval(mixedNetworkPollInterval);
       httpFallbackActiveRef.current = false;
       if (myBeaconPathRef.current) {
         supabase.storage.from('uploads').remove([myBeaconPathRef.current]).catch(() => {});
@@ -642,34 +656,65 @@ export default function App() {
       if (p2pServiceRef.current) {
         p2pServiceRef.current.handleSignal(sig);
       }
-    })
-    .subscribe(async (status) => {
-      if (status === 'SUBSCRIBED') {
-        clearTimeout(wsWatchdogTimer);
-        httpFallbackActiveRef.current = false;
-        setConnStatus('connected');
-        await ch.track({
-          user: myUserId,
-          userName: userNameRef.current.trim() || 'Anonymous',
-          joined: Date.now(),
-        });
-
-        // Broadcast peer-ready to existing peers
-        await dispatchSignal({
-          type: 'peer-ready',
-          fromUserId: myUserId,
-        });
-      } else if (status === 'CLOSED' || status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
-        if (typeof navigator !== 'undefined' && !navigator.onLine) {
-          setConnStatus('offline');
-        } else {
-          activateHttpFallbackLoop();
-        }
-      }
     });
-
     channelRef.current = ch;
     setConnStatus('connecting');
+
+    // If ISP block on *.supabase.co was already detected by HTTPS failover, skip broken wss:// loop cleanly
+    if (isProxyFallbackActive()) {
+      clearTimeout(wsWatchdogTimer);
+      channelRef.current = null;
+      supabase.removeChannel(ch).catch(() => {});
+      activateHttpFallbackLoop();
+    } else {
+      if (!supabase.realtime.isConnected()) {
+        supabase.realtime.connect();
+      }
+      ch.subscribe(async (status) => {
+        if (status === 'SUBSCRIBED') {
+          clearTimeout(wsWatchdogTimer);
+          wsFailureCount = 0;
+          httpFallbackActiveRef.current = false;
+          setConnStatus('connected');
+          await ch.track({
+            user: myUserId,
+            userName: userNameRef.current.trim() || 'Anonymous',
+            joined: Date.now(),
+          });
+
+          // Broadcast peer-ready to existing peers
+          await dispatchSignal({
+            type: 'peer-ready',
+            fromUserId: myUserId,
+          });
+
+          // Discover any HTTP-fallback peer (e.g. peer on ISP blocking wss://)
+          runHttpPollCycle();
+          if (!mixedNetworkPollInterval) {
+            mixedNetworkPollInterval = setInterval(() => {
+              if (disposed || !isJoinedRef.current) return;
+              // Only check fallback mailbox when waiting solo on WS or talking to an HTTP-fallback peer
+              const hasRemoteWsPeer = wsPeersRef.current.some((p) => p.userId !== myUserId);
+              if (!hasRemoteWsPeer || peerUsesHttpFallbackRef.current.size > 0) {
+                runHttpPollCycle();
+              }
+            }, 4000);
+          }
+        } else if (status === 'CLOSED' || status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+          if (typeof navigator !== 'undefined' && !navigator.onLine) {
+            setConnStatus('offline');
+          } else {
+            wsFailureCount += 1;
+            activateHttpFallbackLoop();
+            // Stop endless console/battery WebSocket reconnect spam once ISP block is confirmed
+            if (isProxyFallbackActive() || wsFailureCount >= 2) {
+              clearTimeout(wsWatchdogTimer);
+              stopBlockedWebSocketRetries();
+            }
+          }
+        }
+      });
+    }
 
     if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
       Notification.requestPermission();
