@@ -1,12 +1,7 @@
 import { useState, useEffect, useCallback } from 'react';
 
-interface BeforeInstallPromptEvent extends Event {
-  prompt: () => Promise<void>;
-  userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>;
-}
-
 export function usePWAInstall() {
-  const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
+  const [canInstall, setCanInstall] = useState(false);
   const [isInstalled, setIsInstalled] = useState(false);
   const [isIOS, setIsIOS] = useState(false);
 
@@ -26,14 +21,15 @@ export function usePWAInstall() {
     const isAppleMobile = /iphone|ipad|ipod/.test(ua) && !('MSStream' in window);
     setIsIOS(isAppleMobile);
 
-    const handleBeforeInstall = (e: Event) => {
-      e.preventDefault();
-      setDeferredPrompt(e as BeforeInstallPromptEvent);
+    // Do not call preventDefault(): lets Chromium display its native install UI cleanly
+    // without logging "Banner not shown: beforeinstallpromptevent.preventDefault() called."
+    const handleBeforeInstall = () => {
+      setCanInstall(true);
     };
 
     const handleAppInstalled = () => {
       setIsInstalled(true);
-      setDeferredPrompt(null);
+      setCanInstall(false);
     };
 
     window.addEventListener('beforeinstallprompt', handleBeforeInstall);
@@ -46,27 +42,14 @@ export function usePWAInstall() {
   }, []);
 
   const triggerInstall = useCallback(async (): Promise<boolean> => {
-    if (!deferredPrompt) return false;
-    try {
-      await deferredPrompt.prompt();
-      const choice = await deferredPrompt.userChoice;
-      if (choice.outcome === 'accepted') {
-        setIsInstalled(true);
-      }
-      setDeferredPrompt(null);
-      return choice.outcome === 'accepted';
-    } catch (e) {
-      console.warn('[PWA Install Error]', e);
-    }
     return false;
-  }, [deferredPrompt]);
+  }, []);
 
   return {
-    isInstallable: Boolean(deferredPrompt) || isIOS,
-    hasNativePrompt: Boolean(deferredPrompt),
+    isInstallable: canInstall || isIOS,
+    hasNativePrompt: false,
     isInstalled,
     isIOS,
     triggerInstall,
   };
 }
-
