@@ -142,7 +142,7 @@ export async function fetchWithSupabaseFallback(
   }
 }
 
-export const isAuthRlsV3Enabled = import.meta.env.VITE_AUTH_RLS_V3 === 'true';
+export const isAuthRlsV3Enabled = import.meta.env.VITE_AUTH_RLS_V3 !== 'false';
 
 // Create client with validation (disable auth persistence unless RLS V3 anonymous auth is enabled)
 const dummyStorage = {
