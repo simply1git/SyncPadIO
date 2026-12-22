@@ -44,8 +44,12 @@ const FileManager = lazy(() =>
 const PreviewModal = lazy(() =>
   import('./components/PreviewModal').then((m) => ({ default: m.PreviewModal }))
 );
+const LiveDocPanel = lazy(() =>
+  import('./components/LiveDocPanel').then((m) => ({ default: m.LiveDocPanel }))
+);
 import { usePWAInstall } from './hooks/usePWAInstall';
-import { WebRTCTransferService } from './utils/webrtcTransfer';
+import { WebRTCMeshManager } from './utils/webrtcMesh';
+import type { LiveDocSignal } from './components/LiveDocPanel';
 import { hasRoomPasskey, isRoomLocked } from './utils/webAuthn';
 import {
   sendRealtimeHttpBroadcast,
@@ -98,7 +102,8 @@ export default function App() {
   const [isJoining, setIsJoining] = useState(false);
   const [connStatus, setConnStatus] = useState<ConnectionStatusType>('connecting');
   const [userCount, setUserCount] = useState(1);
-  const [activeTab, setActiveTab] = useState<'text' | 'files'>('text');
+  const [activeTab, setActiveTab] = useState<'text' | 'doc' | 'files'>('text');
+  const [desktopLeftTab, setDesktopLeftTab] = useState<'text' | 'doc'>('text');
   const [keepAlive24h, setKeepAlive24h] = useState(false);
   const [isCreator, setIsCreator] = useState(false);
   const [, setIsOnline] = useState(() => typeof navigator !== 'undefined' ? navigator.onLine : true);
@@ -139,7 +144,8 @@ export default function App() {
 
   // ── Refs ────────────────────────────────────────────────────────────────
   const channelRef = useRef<RealtimeChannel | null>(null);
-  const p2pServiceRef = useRef<WebRTCTransferService | null>(null);
+  const p2pServiceRef = useRef<WebRTCMeshManager | null>(null);
+  const liveDocHandlerRef = useRef<((signal: LiveDocSignal) => void) | null>(null);
   const abortMapRef = useRef<Map<string, () => void>>(new Map());
   const desertionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const httpFallbackCleanupRef = useRef<(() => void) | null>(null);
@@ -164,7 +170,7 @@ export default function App() {
 
   // ── Initialize P2P Service ──────────────────────────────────────────────
   useEffect(() => {
-    const service = new WebRTCTransferService(myUserId);
+    const service = new WebRTCMeshManager(myUserId);
     p2pServiceRef.current = service;
     const unsubTransfers = service.subscribe(setP2pTransfers);
     const unsubTunnel = service.subscribeTunnel(setP2pTunnelState);
@@ -608,12 +614,13 @@ export default function App() {
         desertionTimerRef.current = null;
       }
 
-      // Automatic Pre-Warming: find remote peer userId and pre-warm P2P connection!
+      // Automatic Mesh Pre-Warming: open dedicated P2P pipes for every remote peer in the room
       if (count > 1 && p2pServiceRef.current && ch.state === 'joined') {
-        const remote = disambiguated.find((p) => !p.isMe);
-        if (remote) {
+        const remotePeers = disambiguated.filter((p) => !p.isMe);
+        for (const remote of remotePeers) {
           p2pServiceRef.current.prewarm(remote.userId);
         }
+        p2pServiceRef.current.pruneMissingPeers(new Set(remotePeers.map((p) => p.userId)));
       }
     })
     .on('presence', { event: 'leave' }, () => {
@@ -666,6 +673,11 @@ export default function App() {
       if (p2pServiceRef.current) {
         p2pServiceRef.current.handleSignal(sig);
       }
+    })
+    .on('broadcast', { event: 'yjs-update' }, (res) => {
+      const sig = res.payload as LiveDocSignal | undefined;
+      if (!sig || sig.fromUserId === myUserId) return;
+      liveDocHandlerRef.current?.(sig);
     });
     channelRef.current = ch;
     setConnStatus('connecting');
@@ -1069,7 +1081,10 @@ export default function App() {
     setIsLocked(false);
     setIsCreator(false);
     setKeepAlive24h(false);
-    if (roomId) clearRoomOffline(roomId);
+    if (roomId) {
+      clearRoomOffline(roomId);
+      try { localStorage.removeItem('syncpad_ydoc_' + roomId.toUpperCase()); } catch { /* ignore */ }
+    }
     setIsJoined(false);
     setRoomId('');
     setEncryptionKey(undefined);
@@ -1235,6 +1250,24 @@ export default function App() {
 
   const primaryRemotePeerId = participants.find((p) => !p.isMe)?.userId;
 
+  const handleBroadcastLiveDoc = useCallback((signal: LiveDocSignal) => {
+    const ch = channelRef.current;
+    if (ch && ch.state === 'joined') {
+      ch.send({ type: 'broadcast', event: 'yjs-update', payload: signal }).catch(() => {});
+    } else if (roomIdRef.current && isProxyFallbackActive()) {
+      sendRealtimeHttpBroadcast(roomIdRef.current, 'yjs-update', signal).catch(() => {});
+    }
+  }, []);
+
+  const registerLiveDocHandler = useCallback((handler: (signal: LiveDocSignal) => void) => {
+    liveDocHandlerRef.current = handler;
+    return () => {
+      if (liveDocHandlerRef.current === handler) {
+        liveDocHandlerRef.current = null;
+      }
+    };
+  }, []);
+
   const handleSendP2PFile = async (file: File) => {
     if (!p2pServiceRef.current) return;
     if (userCount <= 1 && !primaryRemotePeerId) {
@@ -1242,7 +1275,9 @@ export default function App() {
       return;
     }
     toast(`Streaming ${file.name} directly via P2P…`, { icon: '⚡' });
-    await p2pServiceRef.current.sendFile(file, primaryRemotePeerId);
+    // Ensure all known remote peers have a mesh session before fan-out
+    participants.filter((p) => !p.isMe).forEach((p) => p2pServiceRef.current?.prewarm(p.userId));
+    await p2pServiceRef.current.sendFile(file);
     updateLastActivity(true);
   };
 
@@ -1259,7 +1294,8 @@ export default function App() {
     } else {
       toast(`Streaming ${files.length} files directly via P2P…`, { icon: '⚡' });
     }
-    await p2pServiceRef.current.sendFiles(files, primaryRemotePeerId);
+    participants.filter((p) => !p.isMe).forEach((p) => p2pServiceRef.current?.prewarm(p.userId));
+    await p2pServiceRef.current.sendFiles(files);
     updateLastActivity(true);
   };
 
@@ -1270,7 +1306,12 @@ export default function App() {
       return;
     }
     toast('Establishing direct P2P tunnel…', { icon: '⚡' });
-    p2pServiceRef.current.reconnect(primaryRemotePeerId);
+    const remotes = participants.filter((p) => !p.isMe);
+    if (remotes.length > 0) {
+      remotes.forEach((p) => p2pServiceRef.current?.reconnect(p.userId));
+    } else {
+      p2pServiceRef.current.reconnect(primaryRemotePeerId);
+    }
   };
 
   const handleCancelP2PTransfer = (transferId: string) => {
@@ -1337,9 +1378,9 @@ export default function App() {
 
           {/* Mobile Navigation Segmented Control */}
           <div className="p-2 md:hidden" style={{ borderBottom: '1px solid var(--border)' }}>
-            <div className="grid grid-cols-2 p-1 rounded-xl bg-surface-2 border border-border">
+            <div className="grid grid-cols-3 p-1 rounded-xl bg-surface-2 border border-border gap-0.5">
               <button
-                className={`py-1.5 rounded-lg text-xs font-semibold transition-all flex items-center justify-center gap-1.5 ${
+                className={`py-1.5 rounded-lg text-xs font-semibold transition-all flex items-center justify-center gap-1 ${
                   activeTab === 'text'
                     ? 'bg-surface text-accent shadow-sm'
                     : 'text-text-muted hover:text-text'
@@ -1349,13 +1390,24 @@ export default function App() {
               >
                 <span>✏️ Snippets</span>
                 {snippets.length > 0 && (
-                  <span className="text-[10px] px-1.5 py-0.2 rounded-full font-mono bg-accent/15 text-accent">
+                  <span className="text-[10px] px-1 py-0.2 rounded-full font-mono bg-accent/15 text-accent">
                     {snippets.length}
                   </span>
                 )}
               </button>
               <button
-                className={`py-1.5 rounded-lg text-xs font-semibold transition-all flex items-center justify-center gap-1.5 ${
+                className={`py-1.5 rounded-lg text-xs font-semibold transition-all flex items-center justify-center gap-1 ${
+                  activeTab === 'doc'
+                    ? 'bg-surface text-accent shadow-sm'
+                    : 'text-text-muted hover:text-text'
+                }`}
+                onClick={() => { setActiveTab('doc'); setDesktopLeftTab('doc'); }}
+                aria-label="View Live Doc tab"
+              >
+                <span>📝 Live Doc</span>
+              </button>
+              <button
+                className={`py-1.5 rounded-lg text-xs font-semibold transition-all flex items-center justify-center gap-1 ${
                   activeTab === 'files'
                     ? 'bg-surface text-accent shadow-sm'
                     : 'text-text-muted hover:text-text'
@@ -1365,7 +1417,7 @@ export default function App() {
               >
                 <span>📁 Files</span>
                 {(files.length > 0 || p2pTransfers.length > 0) && (
-                  <span className="text-[10px] px-1.5 py-0.2 rounded-full font-mono bg-accent/15 text-accent">
+                  <span className="text-[10px] px-1 py-0.2 rounded-full font-mono bg-accent/15 text-accent">
                     {files.length + p2pTransfers.filter(t => t.status === 'completed' || t.downloadUrl).length}
                   </span>
                 )}
@@ -1382,18 +1434,62 @@ export default function App() {
                 </div>
               }
             >
-              <div className={`${activeTab === 'text' ? 'flex' : 'hidden'} md:flex flex-col flex-1 overflow-hidden`}>
-                <SnippetFeed
-                  snippets={snippets}
-                  myUserId={myUserId}
-                  roomId={roomId}
-                  encryptionKey={encryptionKey}
-                  participantMap={participantMap}
-                  initialDraft={pendingShareDraft}
-                  onConsumeInitialDraft={() => setPendingShareDraft(undefined)}
-                  onAddSnippet={handleAddSnippet}
-                  onDeleteSnippet={handleDeleteSnippet}
-                />
+              <div className={`${activeTab === 'text' || activeTab === 'doc' ? 'flex' : 'hidden'} md:flex flex-col flex-1 overflow-hidden`}>
+                {/* Desktop left-pane switcher: Snippets | Live Doc (CRDT) */}
+                <div className="hidden md:flex items-center gap-1 px-2.5 py-2 border-b border-border" style={{ background: 'var(--surface-2)', borderRight: '1px solid var(--border)' }}>
+                  <button
+                    onClick={() => { setDesktopLeftTab('text'); setActiveTab('text'); }}
+                    className={`px-3 py-1 rounded-lg text-xs font-medium transition-all flex items-center gap-1.5 ${
+                      desktopLeftTab === 'text'
+                        ? 'bg-accent/15 text-accent border border-accent/30 font-semibold'
+                        : 'text-text-muted hover:text-text border border-transparent'
+                    }`}
+                  >
+                    <span>✏️ Snippets</span>
+                    <span className="text-[10px] px-1 rounded font-mono" style={{ background: 'rgba(255,255,255,0.08)' }}>
+                      {snippets.length}
+                    </span>
+                  </button>
+                  <button
+                    onClick={() => { setDesktopLeftTab('doc'); setActiveTab('doc'); }}
+                    className={`px-3 py-1 rounded-lg text-xs font-medium transition-all flex items-center gap-1.5 ${
+                      desktopLeftTab === 'doc'
+                        ? 'bg-accent/15 text-accent border border-accent/30 font-semibold'
+                        : 'text-text-muted hover:text-text border border-transparent'
+                    }`}
+                  >
+                    <span>📝 Live Doc</span>
+                    <span className="text-[9px] uppercase font-bold px-1 rounded" style={{ background: 'rgba(34,197,94,0.15)', color: '#22c55e' }}>
+                      CRDT
+                    </span>
+                  </button>
+                </div>
+
+                <div className={`${activeTab === 'doc' ? 'hidden' : 'flex'} ${desktopLeftTab === 'text' ? 'md:flex' : 'md:hidden'} flex-col flex-1 overflow-hidden`}>
+                  <SnippetFeed
+                    snippets={snippets}
+                    myUserId={myUserId}
+                    roomId={roomId}
+                    encryptionKey={encryptionKey}
+                    participantMap={participantMap}
+                    initialDraft={pendingShareDraft}
+                    onConsumeInitialDraft={() => setPendingShareDraft(undefined)}
+                    onAddSnippet={handleAddSnippet}
+                    onDeleteSnippet={handleDeleteSnippet}
+                  />
+                </div>
+
+                <div className={`${activeTab === 'doc' ? 'flex' : 'hidden'} ${desktopLeftTab === 'doc' ? 'md:flex' : 'md:hidden'} flex-col flex-1 overflow-hidden`} style={{ borderRight: '1px solid var(--border)' }}>
+                  <LiveDocPanel
+                    roomId={roomId}
+                    myUserId={myUserId}
+                    encryptionKey={encryptionKey}
+                    userCount={userCount}
+                    onBroadcastSignal={handleBroadcastLiveDoc}
+                    registerSignalHandler={registerLiveDocHandler}
+                    onSaveAsSnippet={(content) => handleAddSnippet(content, Boolean(encryptionKey))}
+                  />
+                </div>
               </div>
 
               <div className={`${activeTab === 'files' ? 'flex' : 'hidden'} md:flex flex-col flex-1 overflow-hidden`}>

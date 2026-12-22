@@ -2,6 +2,7 @@ import { PasskeyRecord } from '../types';
 
 const PASSKEY_STORAGE_PREFIX = 'syncpad_passkey_';
 const LOCKED_STORAGE_PREFIX = 'syncpad_locked_';
+const PRF_WRAP_STORAGE_PREFIX = 'syncpad_prf_wrap_';
 
 export function uint8ArrayToBase64Url(bytes: Uint8Array): string {
   let binary = '';
@@ -61,6 +62,122 @@ export function removeRoomPasskey(roomId: string): void {
   if (typeof sessionStorage !== 'undefined') {
     sessionStorage.removeItem(`${LOCKED_STORAGE_PREFIX}${roomId.toUpperCase()}`);
   }
+  if (typeof localStorage !== 'undefined') {
+    localStorage.removeItem(`${PRF_WRAP_STORAGE_PREFIX}${roomId.toUpperCase()}`);
+  }
+}
+
+export async function isPrfSupported(): Promise<boolean> {
+  if (!isWebAuthnSupported()) return false;
+  const ctor = window.PublicKeyCredential as unknown as {
+    getClientCapabilities?: () => Promise<Record<string, boolean>>;
+  };
+  if (typeof ctor.getClientCapabilities === 'function') {
+    try {
+      const caps = await ctor.getClientCapabilities();
+      return Boolean(caps?.['extension:prf']);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export function hasPrfWrappedKey(roomId: string): boolean {
+  if (typeof localStorage === 'undefined') return false;
+  return Boolean(localStorage.getItem(`${PRF_WRAP_STORAGE_PREFIX}${roomId.toUpperCase()}`));
+}
+
+async function derivePrfAesKey(prfOutput: ArrayBuffer, roomId: string): Promise<CryptoKey> {
+  const salt = await crypto.subtle.digest(
+    'SHA-256',
+    new TextEncoder().encode(`syncpadio-prf-wrap:${roomId.toUpperCase()}`)
+  );
+  const baseKey = await crypto.subtle.importKey('raw', prfOutput, 'HKDF', false, ['deriveKey']);
+  return crypto.subtle.deriveKey(
+    {
+      name: 'HKDF',
+      hash: 'SHA-256',
+      salt,
+      info: new TextEncoder().encode('syncpadio-room-key-wrap-v1'),
+    },
+    baseKey,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt']
+  );
+}
+
+/**
+ * Hardware-backed WebAuthn PRF key wrapping: derives a device-bound AES-256-GCM key
+ * from the authenticator's PRF output and wraps the room's #k= secret in localStorage.
+ */
+export async function wrapRoomKeyWithPrf(roomId: string, roomKey: string): Promise<boolean> {
+  if (!isWebAuthnSupported() || !roomKey.trim()) return false;
+  const cleanRoom = roomId.toUpperCase();
+  const stored = getRoomPasskey(cleanRoom);
+  if (!stored) return false;
+
+  const evalSalt = new TextEncoder().encode(`syncpadio-prf-salt-v1:${cleanRoom}`);
+  const challenge = crypto.getRandomValues(new Uint8Array(32));
+  const assertion = (await navigator.credentials.get({
+    publicKey: {
+      challenge,
+      allowCredentials: [{ id: base64UrlToUint8Array(stored.id) as unknown as BufferSource, type: 'public-key' }],
+      userVerification: 'required',
+      extensions: { prf: { eval: { first: evalSalt } } } as AuthenticationExtensionsClientInputs,
+    },
+  })) as PublicKeyCredential | null;
+
+  const prfResult = (assertion?.getClientExtensionResults?.() as { prf?: { results?: { first?: ArrayBuffer } } } | undefined)?.prf?.results?.first;
+  if (!prfResult) return false;
+
+  const wrapKey = await derivePrfAesKey(prfResult, cleanRoom);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const cipher = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv },
+    wrapKey,
+    new TextEncoder().encode(roomKey)
+  );
+  const payload = {
+    iv: uint8ArrayToBase64Url(iv),
+    ct: uint8ArrayToBase64Url(new Uint8Array(cipher)),
+    createdAt: Date.now(),
+  };
+  localStorage.setItem(`${PRF_WRAP_STORAGE_PREFIX}${cleanRoom}`, JSON.stringify(payload));
+  return true;
+}
+
+export async function unwrapRoomKeyWithPrf(roomId: string): Promise<string | null> {
+  if (!isWebAuthnSupported()) return null;
+  const cleanRoom = roomId.toUpperCase();
+  const stored = getRoomPasskey(cleanRoom);
+  const rawWrap = localStorage.getItem(`${PRF_WRAP_STORAGE_PREFIX}${cleanRoom}`);
+  if (!stored || !rawWrap) return null;
+
+  const parsed = JSON.parse(rawWrap) as { iv: string; ct: string };
+  const evalSalt = new TextEncoder().encode(`syncpadio-prf-salt-v1:${cleanRoom}`);
+  const challenge = crypto.getRandomValues(new Uint8Array(32));
+  const assertion = (await navigator.credentials.get({
+    publicKey: {
+      challenge,
+      allowCredentials: [{ id: base64UrlToUint8Array(stored.id) as unknown as BufferSource, type: 'public-key' }],
+      userVerification: 'required',
+      extensions: { prf: { eval: { first: evalSalt } } } as AuthenticationExtensionsClientInputs,
+    },
+  })) as PublicKeyCredential | null;
+
+  const prfResult = (assertion?.getClientExtensionResults?.() as { prf?: { results?: { first?: ArrayBuffer } } } | undefined)?.prf?.results?.first;
+  if (!prfResult) return null;
+
+  const wrapKey = await derivePrfAesKey(prfResult, cleanRoom);
+  const plainBuf = await crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv: base64UrlToUint8Array(parsed.iv) as unknown as BufferSource },
+    wrapKey,
+    base64UrlToUint8Array(parsed.ct) as unknown as BufferSource
+  );
+  setRoomLocked(cleanRoom, false);
+  return new TextDecoder().decode(plainBuf);
 }
 
 export function isRoomLocked(roomId: string): boolean {

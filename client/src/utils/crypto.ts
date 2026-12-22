@@ -15,6 +15,9 @@ export const ENC_PREFIX_LEGACY = 'ENC:';
 const PBKDF2_ITERATIONS = 100_000;
 const CHUNK_SIZE = 8192;
 const FILE_MAGIC_V3 = new Uint8Array([0x53, 0x50, 0x33, 0x00]); // "SP3\0"
+const FILE_MAGIC_V4 = new Uint8Array([0x53, 0x50, 0x34, 0x00]); // "SP4\0" chunked framed AES-256-GCM
+export const ENCRYPTION_CHUNK_BYTES = 1024 * 1024; // 1 MiB frames for flat mobile RAM
+const CHUNKED_FILE_THRESHOLD_BYTES = 4 * 1024 * 1024; // Auto-chunk files > 4 MiB
 
 /**
  * Checks whether a secret carries full 256-bit URL-safe key entropy (e.g. from generateRoomKey()).
@@ -31,6 +34,24 @@ function hasFileMagicV3(bytes: Uint8Array): boolean {
     if (bytes[i] !== FILE_MAGIC_V3[i]) return false;
   }
   return true;
+}
+
+function hasFileMagicV4(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < FILE_MAGIC_V4.byteLength) return false;
+  for (let i = 0; i < FILE_MAGIC_V4.byteLength; i++) {
+    if (bytes[i] !== FILE_MAGIC_V4[i]) return false;
+  }
+  return true;
+}
+
+function uint32ToBytesBE(value: number): Uint8Array<ArrayBuffer> {
+  const out = new Uint8Array(new ArrayBuffer(4));
+  new DataView(out.buffer).setUint32(0, value >>> 0, false);
+  return out;
+}
+
+function readUint32BE(bytes: Uint8Array, offset: number): number {
+  return new DataView(bytes.buffer, bytes.byteOffset + offset, 4).getUint32(0, false);
 }
 
 /**
@@ -384,12 +405,110 @@ export interface EncryptedFileResult {
  * Binary format: [12-byte IV][Ciphertext + 16-byte Tag].
  * Zero-copy Blob construction (no Base64 bloat).
  */
+/**
+ * Chunked AES-256-GCM file encryption ("SP4\0") using 1 MiB frames and per-chunk
+ * index AAD binding so chunks cannot be reordered, truncated, or swapped.
+ * Keeps peak JS heap flat on large mobile uploads.
+ */
+export async function encryptFileChunked(
+  file: File | Blob,
+  fileName: string,
+  roomId: string,
+  customSecret?: string,
+  chunkSize = ENCRYPTION_CHUNK_BYTES
+): Promise<EncryptedFileResult> {
+  const useHkdf = isHighEntropyKey(customSecret);
+  const key = useHkdf
+    ? await deriveHkdfKey(roomId, customSecret!)
+    : await deriveKey(roomId, customSecret);
+
+  const chunkCount = Math.max(1, Math.ceil(file.size / chunkSize));
+  const header = new Uint8Array(9);
+  header.set(FILE_MAGIC_V4, 0);
+  header[4] = useHkdf ? 1 : 0; // key derivation mode flag
+  header.set(uint32ToBytesBE(chunkCount), 5);
+
+  const parts: BlobPart[] = [header];
+  for (let idx = 0; idx < chunkCount; idx++) {
+    const start = idx * chunkSize;
+    const end = Math.min(start + chunkSize, file.size);
+    const plainChunk = await file.slice(start, end).arrayBuffer();
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const aad = uint32ToBytesBE(idx);
+    const cipherBuf = await crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv, additionalData: aad as unknown as BufferSource },
+      key,
+      plainChunk
+    );
+    parts.push(uint32ToBytesBE(cipherBuf.byteLength), iv, cipherBuf);
+  }
+
+  return {
+    encryptedBlob: new Blob(parts, { type: 'application/octet-stream' }),
+    originalName: fileName,
+    originalSize: file.size,
+    originalType: file.type || getMimeTypeFromName(fileName),
+  };
+}
+
+export async function decryptFileChunked(
+  bytes: Uint8Array,
+  roomId: string,
+  customSecret?: string,
+  mimeType?: string
+): Promise<Blob> {
+  if (bytes.byteLength < 9) {
+    throw new Error('Encrypted V4 chunked payload header truncated');
+  }
+  const useHkdf = bytes[4] === 1;
+  const chunkCount = readUint32BE(bytes, 5);
+  if (useHkdf && (!customSecret || customSecret.trim() === '')) {
+    throw new Error('Missing #k= encryption key for V4 HKDF encrypted file');
+  }
+  const key = useHkdf
+    ? await deriveHkdfKey(roomId, customSecret!)
+    : await deriveKey(roomId, customSecret);
+
+  const plainParts: BlobPart[] = [];
+  let cursor = 9;
+  for (let idx = 0; idx < chunkCount; idx++) {
+    if (cursor + 16 > bytes.byteLength) {
+      throw new Error('Encrypted V4 chunk header truncated');
+    }
+    const cipherLen = readUint32BE(bytes, cursor);
+    cursor += 4;
+    const iv = bytes.slice(cursor, cursor + 12);
+    cursor += 12;
+    if (cursor + cipherLen > bytes.byteLength) {
+      throw new Error('Encrypted V4 chunk ciphertext truncated');
+    }
+    const ciphertext = bytes.slice(cursor, cursor + cipherLen);
+    cursor += cipherLen;
+    const aad = uint32ToBytesBE(idx);
+    const plainBuf = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv, additionalData: aad as unknown as BufferSource },
+      key,
+      ciphertext
+    );
+    plainParts.push(plainBuf);
+  }
+
+  if (cursor !== bytes.byteLength) {
+    throw new Error('Encrypted V4 payload has unexpected trailing bytes');
+  }
+
+  return new Blob(plainParts, { type: mimeType || 'application/octet-stream' });
+}
+
 export async function encryptFile(
   file: File | Blob,
   fileName: string,
   roomId: string,
   customSecret?: string
 ): Promise<EncryptedFileResult> {
+  if (file.size > CHUNKED_FILE_THRESHOLD_BYTES) {
+    return encryptFileChunked(file, fileName, roomId, customSecret);
+  }
   const useV3 = isHighEntropyKey(customSecret);
   const key = useV3
     ? await deriveHkdfKey(roomId, customSecret!)
@@ -429,6 +548,10 @@ export async function decryptFile(
   const bytes = encryptedData instanceof ArrayBuffer
     ? new Uint8Array(encryptedData)
     : new Uint8Array(encryptedData.buffer, encryptedData.byteOffset, encryptedData.byteLength);
+
+  if (hasFileMagicV4(bytes)) {
+    return decryptFileChunked(bytes, roomId, customSecret, mimeType);
+  }
 
   if (hasFileMagicV3(bytes)) {
     if (bytes.byteLength < 32) {

@@ -29,3 +29,8 @@ server/uploads/*
 .env*.local
 
 fiverr_gallery/
+
+# Playwright & Tauri build artifacts
+test-results/
+playwright-report/
+src-tauri/target/

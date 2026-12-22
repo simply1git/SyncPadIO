@@ -8,6 +8,8 @@ import {
   isRoomLocked,
   setRoomLocked,
   isWebAuthnSupported,
+  isPrfSupported,
+  hasPrfWrappedKey,
 } from './webAuthn';
 
 const createMockStorage = () => {
@@ -78,5 +80,14 @@ describe('WebAuthn Biometric Passkeys Utility', () => {
   it('detects WebAuthn support correctly based on window context', () => {
     const supported = isWebAuthnSupported();
     expect(typeof supported).toBe('boolean');
+  });
+
+  it('handles WebAuthn PRF capability and wrapped key state cleanly', async () => {
+    expect(await isPrfSupported()).toBe(false);
+    expect(hasPrfWrappedKey(testRoom)).toBe(false);
+    localStorage.setItem(`syncpad_prf_wrap_${testRoom}`, JSON.stringify({ iv: 'a', ct: 'b' }));
+    expect(hasPrfWrappedKey(testRoom)).toBe(true);
+    removeRoomPasskey(testRoom);
+    expect(hasPrfWrappedKey(testRoom)).toBe(false);
   });
 });

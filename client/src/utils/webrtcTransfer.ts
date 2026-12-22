@@ -166,6 +166,8 @@ export class WebRTCTransferService {
   private sendQueue: QueuedSendItem[] = [];
   private activeSenderTransferId: string | null = null;
   private isConnectingPipe = false;
+  private activeResumeOffsets: Map<string, number> = new Map();
+  private sentFilesByTransferId: Map<string, File> = new Map();
 
   constructor(myUserId: string) {
     this.myUserId = myUserId;
@@ -958,6 +960,16 @@ export class WebRTCTransferService {
         this.cancelTransfer(msg.id, false);
         return;
       }
+
+      // Resumable offset request after transient network drop
+      if (msg.type === 'resume-request' && typeof msg.id === 'string' && typeof msg.offset === 'number') {
+        const cachedFile = this.sentFilesByTransferId.get(msg.id);
+        if (cachedFile && msg.offset > 0 && msg.offset < cachedFile.size) {
+          this.activeResumeOffsets.set(msg.id, msg.offset);
+          this.streamFileOverDualChannel(msg.id, cachedFile, msg.offset);
+        }
+        return;
+      }
     } catch (e) {
       console.warn('[WebRTC Control Frame Error]', e);
     }
@@ -1092,7 +1104,17 @@ export class WebRTCTransferService {
     });
   }
 
-  private async streamFileOverDualChannel(transferId: string, file: File): Promise<void> {
+  public requestResume(transferId: string, byteOffset: number): boolean {
+    if (!this.controlDC || this.controlDC.readyState !== 'open' || byteOffset <= 0) return false;
+    try {
+      this.controlDC.send(JSON.stringify({ type: 'resume-request', id: transferId, offset: byteOffset }));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async streamFileOverDualChannel(transferId: string, file: File, startOffset = 0): Promise<void> {
     const ctrl = this.controlDC;
     const stream = this.streamDC;
 
@@ -1103,6 +1125,7 @@ export class WebRTCTransferService {
       return;
     }
 
+    this.sentFilesByTransferId.set(transferId, file);
     wakeLock.retain();
     // Compute SHA-256 asynchronously alongside streaming (<= 50 MiB) so zero start latency is added
     const sha256Promise = computeBlobSha256(file);
@@ -1115,30 +1138,33 @@ export class WebRTCTransferService {
       // Ignored on environments without writable threshold
     }
 
-    // 1. Send Header Frame over Control Channel
-    try {
-      ctrl.send(
-        JSON.stringify({
-          type: 'file-header',
-          id: transferId,
-          name: file.name,
-          size: file.size,
-          mimeType: file.type || 'application/octet-stream',
-          senderName: this.senderName,
-          senderId: this.myUserId,
-          timestamp: Date.now(),
-        })
-      );
-    } catch (e) {
-      console.warn('[WebRTC Stream Header Error]', e);
-      wakeLock.release();
-      this.updateTransfer(transferId, { status: 'failed', error: 'Failed to dispatch file header' });
-      this.activeSenderTransferId = null;
-      this.processNextInSendQueue();
-      return;
+    // 1. Send Header Frame over Control Channel (skip when resuming an existing partial transfer)
+    if (startOffset === 0) {
+      try {
+        ctrl.send(
+          JSON.stringify({
+            type: 'file-header',
+            id: transferId,
+            name: file.name,
+            size: file.size,
+            mimeType: file.type || 'application/octet-stream',
+            senderName: this.senderName,
+            senderId: this.myUserId,
+            timestamp: Date.now(),
+            startOffset: 0,
+          })
+        );
+      } catch (e) {
+        console.warn('[WebRTC Stream Header Error]', e);
+        wakeLock.release();
+        this.updateTransfer(transferId, { status: 'failed', error: 'Failed to dispatch file header' });
+        this.activeSenderTransferId = null;
+        this.processNextInSendQueue();
+        return;
+      }
     }
 
-    let offset = 0;
+    let offset = Math.max(0, Math.min(startOffset, file.size));
     let lastTime = Date.now();
     let bytesSinceLast = 0;
 
@@ -1316,6 +1342,8 @@ export class WebRTCTransferService {
     this.activeRemotePeerId = undefined;
     this.pendingCandidates.clear();
     this.abortedTransfers.clear();
+    this.activeResumeOffsets.clear();
+    this.sentFilesByTransferId.clear();
     this.activeIncomingWriter = null;
     this.activeIncomingMeta = null;
     this.activeIncomingTransferId = null;

@@ -11,6 +11,7 @@ import {
   ENC_PREFIX_V2,
   isHighEntropyKey,
   encryptFile,
+  encryptFileChunked,
   decryptFile,
   safeDecryptFile,
   deriveKey,
@@ -254,6 +255,37 @@ describe('SyncPadIO Cryptography Engine V2', () => {
       const decBlob = await decryptFile(encBuf, roomId, roomKey);
       expect(Array.from(new Uint8Array(await decBlob.arrayBuffer()))).toEqual(Array.from(payload));
       await expect(decryptFile(encBuf, roomId, undefined)).rejects.toThrow();
+    });
+
+    it('chunk-encrypts and decrypts files with SP4 per-chunk AAD integrity protection', async () => {
+      const roomId = 'CHUNK4';
+      const roomKey = await generateRoomKey();
+      const raw = new Uint8Array(256 * 1024 + 37);
+      for (let i = 0; i < raw.length; i++) raw[i] = (i * 31 + 7) & 0xff;
+
+      // Force 3 chunks of 100 KiB to verify multi-frame AAD boundary handling
+      const { encryptedBlob } = await encryptFileChunked(
+        new Blob([raw], { type: 'application/octet-stream' }),
+        'chunked.bin',
+        roomId,
+        roomKey,
+        100 * 1024
+      );
+      const encBytes = new Uint8Array(await encryptedBlob.arrayBuffer());
+      // Magic header starts with "SP4\0"
+      expect(String.fromCharCode(encBytes[0], encBytes[1], encBytes[2])).toBe('SP4');
+
+      const decBlob = await decryptFile(encBytes, roomId, roomKey, 'application/octet-stream');
+      const decBytes = new Uint8Array(await decBlob.arrayBuffer());
+      expect(decBytes.byteLength).toBe(raw.byteLength);
+      expect(decBytes[0]).toBe(raw[0]);
+      expect(decBytes[raw.length - 1]).toBe(raw[raw.length - 1]);
+
+      // Tampering a ciphertext byte must throw AuthenticationError
+      const tampered = encBytes.slice();
+      tampered[tampered.length - 5] ^= 0xff;
+      await expect(decryptFile(tampered, roomId, roomKey)).rejects.toThrow();
+      await expect(decryptFile(encBytes, roomId, undefined)).rejects.toThrow();
     });
   });
 });

@@ -7,7 +7,8 @@
     "dev": "vite --host",
     "build": "tsc -b && vite build",
     "lint": "eslint .",
-    "test": "vitest run",
+    "test": "vitest run src",
+    "e2e": "playwright test",
     "preview": "vite preview"
   },
   "dependencies": {
@@ -23,9 +24,11 @@
     "react-markdown": "^10.1.0",
     "react-syntax-highlighter": "^16.1.0",
     "remark-gfm": "^4.0.1",
-    "tailwind-merge": "^2.2.1"
+    "tailwind-merge": "^2.2.1",
+    "yjs": "^13.6.33"
   },
   "devDependencies": {
+    "@playwright/test": "^1.66.1",
     "@tailwindcss/typography": "^0.5.19",
     "@types/jszip": "^3.4.0",
     "@types/node": "^25.2.0",

@@ -400,11 +400,10 @@ export function FileManager({
           {/* Cloud Storage Tab */}
           <button
             onClick={() => setActiveMode('cloud')}
-            className={`px-3 py-1.5 rounded-lg font-medium transition-all flex items-center justify-center gap-1.5 ${
-              activeMode === 'cloud'
-                ? 'bg-accent/15 text-accent shadow-sm border border-accent/30 font-semibold'
-                : 'text-text-muted hover:text-text border border-transparent'
-            }`}
+            className={`px-3 py-1.5 rounded-lg font-medium transition-all flex items-center justify-center gap-1.5 ${activeMode === 'cloud'
+              ? 'bg-accent/15 text-accent shadow-sm border border-accent/30 font-semibold'
+              : 'text-text-muted hover:text-text border border-transparent'
+              }`}
             style={{ color: activeMode === 'cloud' ? 'var(--accent)' : 'var(--text-muted)' }}
           >
             <Cloud size={13} />
@@ -420,11 +419,10 @@ export function FileManager({
           {/* Direct P2P Stream Tab */}
           <button
             onClick={() => setActiveMode('p2p')}
-            className={`px-3 py-1.5 rounded-lg font-medium transition-all flex items-center justify-center gap-1.5 ${
-              activeMode === 'p2p'
-                ? 'bg-sky-500/15 text-sky-400 shadow-sm border border-sky-400/30 font-semibold'
-                : 'text-text-muted hover:text-text border border-transparent'
-            }`}
+            className={`px-3 py-1.5 rounded-lg font-medium transition-all flex items-center justify-center gap-1.5 ${activeMode === 'p2p'
+              ? 'bg-sky-500/15 text-sky-400 shadow-sm border border-sky-400/30 font-semibold'
+              : 'text-text-muted hover:text-text border border-transparent'
+              }`}
             style={{ color: activeMode === 'p2p' ? '#38bdf8' : 'var(--text-muted)' }}
           >
             <Zap size={13} className={activeP2P.length > 0 ? 'animate-pulse text-amber-400' : ''} />
@@ -494,9 +492,8 @@ export function FileManager({
           {/* Cloud Dropzone */}
           <div className="m-3 space-y-2">
             <div
-              className={`rounded-xl border-2 border-dashed flex items-center justify-center gap-3 cursor-pointer transition-all ${
-                cloudDragActive ? 'drag-active' : ''
-              }`}
+              className={`rounded-xl border-2 border-dashed flex items-center justify-center gap-3 cursor-pointer transition-all ${cloudDragActive ? 'drag-active' : ''
+                }`}
               style={{
                 padding: '14px',
                 borderColor: cloudDragActive ? 'var(--accent)' : 'var(--border)',
@@ -684,9 +681,8 @@ export function FileManager({
           {/* P2P Dedicated Dropzone (Identical to Cloud Storage dropzone layout) */}
           <div className="m-3 space-y-2">
             <div
-              className={`rounded-xl border-2 border-dashed flex items-center justify-center gap-3 cursor-pointer transition-all ${
-                p2pDragActive ? 'drag-active' : ''
-              }`}
+              className={`rounded-xl border-2 border-dashed flex items-center justify-center gap-3 cursor-pointer transition-all ${p2pDragActive ? 'drag-active' : ''
+                }`}
               style={{
                 padding: '14px',
                 borderColor: p2pDragActive ? '#38bdf8' : 'var(--border)',
@@ -720,7 +716,14 @@ export function FileManager({
                       }
                     >
                       <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                      <span>P2P Active {p2pTunnelState.latencyMs !== null ? `(${p2pTunnelState.latencyMs}ms)` : '· Ready'}</span>
+                      <span>
+                        P2P Active
+                        {p2pTunnelState.connectedPeers && p2pTunnelState.connectedPeers > 1
+                          ? ` (${p2pTunnelState.connectedPeers} peers)`
+                          : p2pTunnelState.latencyMs !== null
+                            ? ` (${p2pTunnelState.latencyMs}ms)`
+                            : ' · Ready'}
+                      </span>
                       {p2pTunnelState.sasEmojis && (
                         <span
                           className="ml-0.5 pl-1.5 border-l border-emerald-500/30 tracking-tight"
@@ -840,9 +843,8 @@ export function FileManager({
                         {t.status === 'queued'
                           ? 'Queued'
                           : t.status === 'connecting'
-                          ? 'Connecting…'
-                          : `${t.progress}%${t.speed > 0 ? ` · ${(t.speed / (1024 * 1024)).toFixed(1)} MB/s` : ''}${
-                              t.etaSeconds !== undefined && t.etaSeconds > 0 ? ` · ETA: ${t.etaSeconds}s` : ''
+                            ? 'Connecting…'
+                            : `${t.progress}%${t.speed > 0 ? ` · ${(t.speed / (1024 * 1024)).toFixed(1)} MB/s` : ''}${t.etaSeconds !== undefined && t.etaSeconds > 0 ? ` · ETA: ${t.etaSeconds}s` : ''
                             }`}
                       </span>
                       {onCancelP2PTransfer && (

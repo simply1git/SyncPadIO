@@ -75,6 +75,7 @@ export interface P2PTunnelState {
   remotePeerId?: string;
   sasEmojis?: string;
   chunkSize?: number;
+  connectedPeers?: number;
 }
 
 export interface WebRTCSignalPayload {
