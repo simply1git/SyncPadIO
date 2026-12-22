@@ -179,6 +179,21 @@ export async function ensureAnonymousAuth(): Promise<string | null> {
   }
 }
 
+export async function getActiveAuthBearerToken(): Promise<string> {
+  if (isAuthRlsV3Enabled) {
+    try {
+      const { data } = await supabase.auth.getSession();
+      if (data.session?.access_token) return data.session.access_token;
+      await ensureAnonymousAuth();
+      const { data: refreshed } = await supabase.auth.getSession();
+      if (refreshed.session?.access_token) return refreshed.session.access_token;
+    } catch {
+      // Fall back to anon key if auth session unavailable
+    }
+  }
+  return supabaseAnonKey;
+}
+
 export async function ensureRoomMembership(
   roomId: string,
   role: 'creator' | 'member'
@@ -186,9 +201,10 @@ export async function ensureRoomMembership(
   if (!isAuthRlsV3Enabled) return true;
   const uid = await ensureAnonymousAuth();
   if (!uid) return false;
+  // ignoreDuplicates avoids triggering an UPDATE policy that room_members intentionally omits
   const { error } = await supabase.from('room_members').upsert(
     { room_id: roomId.toUpperCase(), user_id: uid, role },
-    { onConflict: 'room_id,user_id' }
+    { onConflict: 'room_id,user_id', ignoreDuplicates: true }
   );
   return !error;
 }

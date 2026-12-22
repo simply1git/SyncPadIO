@@ -808,6 +808,26 @@ export default function App() {
       const persistRoom = async (): Promise<boolean> => {
         if (isAuthRlsV3Enabled) {
           await ensureAnonymousAuth();
+          for (let attempt = 0; attempt < 2; attempt++) {
+            // Use INSERT (not UPSERT) so RLS does not fire the creator-only UPDATE policy before room_members exists
+            const { error } = await supabase.from('rooms').insert({
+              id: cleanId,
+              created_at: now,
+              last_activity: now,
+              status: initialStatus,
+            });
+            if (!error || error.code === '23505') {
+              const joined = await ensureRoomMembership(cleanId, error?.code === '23505' ? 'member' : 'creator');
+              if (joined) return true;
+            }
+            if (attempt === 0) {
+              await new Promise((r) => setTimeout(r, 400));
+            } else {
+              if (import.meta.env.DEV) console.warn('[Room Create Notice V3]', error);
+              return false;
+            }
+          }
+          return false;
         }
         for (let attempt = 0; attempt < 2; attempt++) {
           const { error } = await supabase.from('rooms').upsert({
@@ -816,12 +836,7 @@ export default function App() {
             last_activity: now,
             status: initialStatus,
           }, { onConflict: 'id' });
-          if (!error) {
-            if (isAuthRlsV3Enabled) {
-              await ensureRoomMembership(cleanId, 'creator');
-            }
-            return true;
-          }
+          if (!error) return true;
           if (attempt === 0) {
             await new Promise((r) => setTimeout(r, 600));
           } else {

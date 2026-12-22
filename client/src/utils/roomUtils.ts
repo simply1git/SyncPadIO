@@ -2,6 +2,7 @@ import {
   supabase,
   supabaseUrl,
   supabaseAnonKey,
+  getActiveAuthBearerToken,
   isProxyFallbackActive,
   activateProxyFallback,
   getProxyBaseUrl,
@@ -60,6 +61,7 @@ export const uploadFileToRoom = ({
         onProgress?.(8);
 
         // 2. Transmit raw binary ciphertext over XHR (with automatic proxy fallback for ISP blocks)
+        const authBearer = await getActiveAuthBearerToken();
         const MAX_EDGE_PROXY_BYTES = 4.4 * 1024 * 1024;
         const sendViaXhr = (baseOrigin: string, canRetryViaProxy: boolean) => {
           const currentXhr = new XMLHttpRequest();
@@ -122,7 +124,7 @@ export const uploadFileToRoom = ({
 
           currentXhr.open('POST', `${baseOrigin}/storage/v1/object/uploads/${storagePath}`);
           currentXhr.setRequestHeader('apikey', supabaseAnonKey);
-          currentXhr.setRequestHeader('Authorization', `Bearer ${supabaseAnonKey}`);
+          currentXhr.setRequestHeader('Authorization', `Bearer ${authBearer}`);
           currentXhr.setRequestHeader('Content-Type', 'application/octet-stream');
           currentXhr.setRequestHeader('x-upsert', 'false');
           currentXhr.setRequestHeader('Cache-Control', 'no-cache');
