@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { X, Copy, Check, Link, ShieldCheck, Globe, Clock } from 'lucide-react';
+import { X, Copy, Check, Link, ShieldCheck, Globe, Clock, Share2 } from 'lucide-react';
 import { QRCodeCanvas } from 'qrcode.react';
 import toast from 'react-hot-toast';
 import { generateShareUrl } from '../utils/crypto';
@@ -47,6 +47,25 @@ export function ShareModal({
     toast.success('Room code copied!');
   };
 
+  const canNativeShare = typeof navigator !== 'undefined' && typeof navigator.share === 'function';
+
+  const handleNativeShare = async () => {
+    if (!canNativeShare) return;
+    try {
+      await navigator.share({
+        title: `SyncPadIO Room ${roomId}`,
+        text: encryptionKey
+          ? `Join my encrypted SyncPadIO room (${roomId})`
+          : `Join my SyncPadIO room (${roomId})`,
+        url,
+      });
+    } catch (e) {
+      if ((e as Error).name !== 'AbortError') {
+        await copyLink();
+      }
+    }
+  };
+
   return (
     <div
       className="modal-backdrop"
@@ -68,11 +87,17 @@ export function ShareModal({
         </div>
 
         {/* E2EE indicator badge */}
-        {encryptionKey && (
+        {encryptionKey ? (
           <div className="flex items-center gap-2 px-3 py-1.5 rounded-lg mb-4 text-xs font-medium"
             style={{ background: 'rgba(34,197,94,0.1)', color: '#22c55e', border: '1px solid rgba(34,197,94,0.2)' }}>
             <ShieldCheck size={14} />
-            <span>Zero-Knowledge E2EE Link — Key embedded in URL hash</span>
+            <span>Zero-Knowledge E2EE Link — #k= key embedded in URL hash</span>
+          </div>
+        ) : (
+          <div className="flex items-center gap-2 px-3 py-1.5 rounded-lg mb-4 text-xs font-medium"
+            style={{ background: 'rgba(245,158,11,0.1)', color: '#f59e0b', border: '1px solid rgba(245,158,11,0.25)' }}>
+            <ShieldCheck size={14} />
+            <span>Code-only key active — create a new room for a #k= zero-knowledge link</span>
           </div>
         )}
 
@@ -123,6 +148,16 @@ export function ShareModal({
               {copied ? <Check size={14} /> : <Link size={14} />}
               {copied ? 'Copied' : 'Copy'}
             </button>
+            {canNativeShare && (
+              <button
+                onClick={handleNativeShare}
+                aria-label="Share room link via system sheet"
+                className="btn-ghost px-3 py-2 flex items-center gap-1.5 text-sm"
+                title="Share via system share sheet"
+              >
+                <Share2 size={14} />
+              </button>
+            )}
           </div>
         </div>
 

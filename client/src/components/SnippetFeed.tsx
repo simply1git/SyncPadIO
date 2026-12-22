@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { Search, ClipboardList, Lock, Unlock } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { SnippetCard } from './SnippetCard';
@@ -12,6 +12,8 @@ interface Props {
   roomId: string;
   encryptionKey?: string;
   participantMap?: Map<string, DisambiguatedParticipant>;
+  initialDraft?: string;
+  onConsumeInitialDraft?: () => void;
   onAddSnippet: (text: string, encrypted: boolean) => Promise<void>;
   onDeleteSnippet: (id: string) => void;
 }
@@ -22,6 +24,8 @@ export function SnippetFeed({
   roomId,
   encryptionKey,
   participantMap,
+  initialDraft,
+  onConsumeInitialDraft,
   onAddSnippet,
   onDeleteSnippet,
 }: Props) {
@@ -29,6 +33,13 @@ export function SnippetFeed({
   const [encryptMode, setEncryptMode] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [isSending, setIsSending] = useState(false);
+
+  useEffect(() => {
+    if (initialDraft && initialDraft.trim()) {
+      setText((prev) => (prev.trim() ? `${prev}\n${initialDraft}` : initialDraft));
+      onConsumeInitialDraft?.();
+    }
+  }, [initialDraft, onConsumeInitialDraft]);
 
   const filteredSnippets = useMemo(() => {
     if (!searchQuery.trim()) return snippets;

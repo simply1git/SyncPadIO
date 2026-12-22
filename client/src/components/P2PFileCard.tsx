@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Download, Trash2, Eye, Check, Zap, Share2 } from 'lucide-react';
+import { Download, Trash2, Eye, Check, Zap, Share2, ShieldCheck } from 'lucide-react';
 import { getFileType } from '../utils/fileIcons';
 import { formatFileSize } from '../utils/helpers';
 import { P2PTransfer, FileData } from '../types';
@@ -100,9 +100,14 @@ export function P2PFileCard({
           color: '#22c55e',
           border: '1px solid rgba(34, 197, 94, 0.3)',
         }}
-        title="Direct WebRTC Peer-to-Peer Stream"
+        title={
+          transfer.verified
+            ? 'Direct WebRTC Peer-to-Peer Stream — SHA-256 verified'
+            : 'Direct WebRTC Peer-to-Peer Stream'
+        }
       >
         <Zap size={11} /> P2P
+        {transfer.verified && <ShieldCheck size={10} aria-label="SHA-256 verified" />}
       </div>
 
       {/* Thumbnail / Icon (exact match to FileCard) */}

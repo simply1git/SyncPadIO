@@ -1,10 +1,11 @@
-import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo, lazy, Suspense } from 'react';
 import { RealtimeChannel } from '@supabase/supabase-js';
 import { Toaster, toast } from 'react-hot-toast';
 import { supabase, isProxyFallbackActive } from './supabaseClient';
 import { useRoomLifecycle, TWENTY_FOUR_HOURS_MS, DEFAULT_EPHEMERAL_TIMEOUT_MS } from './hooks/useRoomLifecycle';
 import { uploadFileToRoom, deleteFileFromRoom } from './utils/roomUtils';
-import { encryptText, getRoomKeyFromHash, setRoomKeyToHash } from './utils/crypto';
+import { encryptText, generateRoomKey, getRoomKeyFromHash, setRoomKeyToHash } from './utils/crypto';
+import { sweepOrphanedOPFSFiles } from './utils/opfsStorage';
 import { startKeepAliveService } from './utils/keepAlive';
 import {
   extractRoomCode,
@@ -27,15 +28,22 @@ import {
 } from './utils/offlineStore';
 import { HomeScreen } from './components/HomeScreen';
 import { RoomHeader } from './components/RoomHeader';
-import { SnippetFeed } from './components/SnippetFeed';
-import { FileManager } from './components/FileManager';
 import { ShareModal } from './components/ShareModal';
-import { PreviewModal } from './components/PreviewModal';
 import { BiometricModal } from './components/BiometricModal';
 import { LockScreen } from './components/LockScreen';
 import { SessionLifetimeModal } from './components/SessionLifetimeModal';
 import { InstallModal } from './components/InstallModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
+
+const SnippetFeed = lazy(() =>
+  import('./components/SnippetFeed').then((m) => ({ default: m.SnippetFeed }))
+);
+const FileManager = lazy(() =>
+  import('./components/FileManager').then((m) => ({ default: m.FileManager }))
+);
+const PreviewModal = lazy(() =>
+  import('./components/PreviewModal').then((m) => ({ default: m.PreviewModal }))
+);
 import { usePWAInstall } from './hooks/usePWAInstall';
 import { WebRTCTransferService } from './utils/webrtcTransfer';
 import { hasRoomPasskey, isRoomLocked } from './utils/webAuthn';
@@ -116,6 +124,8 @@ export default function App() {
   const [showNameModal, setShowNameModal] = useState(false);
   const [showInstallModal, setShowInstallModal] = useState(false);
   const [participants, setParticipants] = useState<DisambiguatedParticipant[]>([]);
+  const [pendingShareDraft, setPendingShareDraft] = useState<string | undefined>(undefined);
+  const [initialFileMode, setInitialFileMode] = useState<'cloud' | 'p2p'>('cloud');
 
   const participantMap = useMemo(() => {
     const map = new Map<string, DisambiguatedParticipant>();
@@ -961,12 +971,36 @@ export default function App() {
     }
   }, [myUserId, myDeviceId, deleteRoom, flushPendingOfflineSnippets, setupRealtimeChannel]);
 
-  // ── URL Parameter Auto-Join ─────────────────────────────────────────────
+  // ── Cold-Start OPFS Cleanup Sweep ───────────────────────────────────────
+  useEffect(() => {
+    sweepOrphanedOPFSFiles().catch(() => {});
+  }, []);
+
+  // ── URL Parameter Auto-Join, PWA Share Target & Shortcuts ───────────────
   const hasAutoJoinedRef = useRef(false);
 
   useEffect(() => {
     if (hasAutoJoinedRef.current) return;
     const params = new URLSearchParams(window.location.search);
+
+    if (params.get('tab') === 'p2p') {
+      setActiveTab('files');
+      setInitialFileMode('p2p');
+    }
+
+    if (params.get('share-target') === 'true') {
+      const parts = [params.get('title'), params.get('text'), params.get('url')]
+        .map((v) => (v || '').trim())
+        .filter(Boolean);
+      const sharedText = parts.join('\n');
+      if (sharedText) {
+        setPendingShareDraft(sharedText);
+        setActiveTab('text');
+        toast.success('Shared content ready — create or join a room to paste it');
+      }
+      window.history.replaceState({}, '', window.location.pathname + window.location.hash);
+    }
+
     const roomParam = params.get('room');
     if (roomParam) {
       const clean = extractRoomCode(roomParam);
@@ -981,24 +1015,28 @@ export default function App() {
     }
   }, [joinRoomRealtime, userName]);
 
-  // ── Session Creation Handlers ───────────────────────────────────────────
+  // ── Session Creation Handlers (Default Zero-Knowledge #k= Key) ──────────
   const handleCreateNewSession = async (keep24h = false) => {
     if (!userName.trim()) {
       handleUpdateUserName('Host-' + Math.random().toString(36).slice(2, 6).toUpperCase());
     }
     const newRoomId = generateRoomId();
+    const e2eeKey = await generateRoomKey();
+    setRoomKeyToHash(e2eeKey);
     try { localStorage.setItem('syncpad_creator_' + newRoomId, myDeviceId); } catch { /* ignore */ }
     setIsCreator(true);
-    joinRoomRealtime(newRoomId, undefined, keep24h, true);
+    joinRoomRealtime(newRoomId, e2eeKey, keep24h, true);
   };
 
   const handleCreateCustomSession = async (customCode: string, keep24h = false) => {
     if (!userName.trim()) {
       handleUpdateUserName('Host-' + Math.random().toString(36).slice(2, 6).toUpperCase());
     }
+    const e2eeKey = await generateRoomKey();
+    setRoomKeyToHash(e2eeKey);
     try { localStorage.setItem('syncpad_creator_' + customCode, myDeviceId); } catch { /* ignore */ }
     setIsCreator(true);
-    joinRoomRealtime(customCode, undefined, keep24h, true);
+    joinRoomRealtime(customCode, e2eeKey, keep24h, true);
   };
 
   const handleToggle24hRetention = async (enabled: boolean) => {
@@ -1337,42 +1375,53 @@ export default function App() {
 
           {/* Main workspace container */}
           <div className="flex-1 flex flex-col md:flex-row overflow-hidden">
-            <div className={`${activeTab === 'text' ? 'flex' : 'hidden'} md:flex flex-col flex-1 overflow-hidden`}>
-              <SnippetFeed
-                snippets={snippets}
-                myUserId={myUserId}
-                roomId={roomId}
-                encryptionKey={encryptionKey}
-                participantMap={participantMap}
-                onAddSnippet={handleAddSnippet}
-                onDeleteSnippet={handleDeleteSnippet}
-              />
-            </div>
+            <Suspense
+              fallback={
+                <div className="flex-1 flex items-center justify-center p-8 text-xs" style={{ color: 'var(--text-muted)' }}>
+                  Loading workspace…
+                </div>
+              }
+            >
+              <div className={`${activeTab === 'text' ? 'flex' : 'hidden'} md:flex flex-col flex-1 overflow-hidden`}>
+                <SnippetFeed
+                  snippets={snippets}
+                  myUserId={myUserId}
+                  roomId={roomId}
+                  encryptionKey={encryptionKey}
+                  participantMap={participantMap}
+                  initialDraft={pendingShareDraft}
+                  onConsumeInitialDraft={() => setPendingShareDraft(undefined)}
+                  onAddSnippet={handleAddSnippet}
+                  onDeleteSnippet={handleDeleteSnippet}
+                />
+              </div>
 
-            <div className={`${activeTab === 'files' ? 'flex' : 'hidden'} md:flex flex-col flex-1 overflow-hidden`}>
-              <FileManager
-                files={files}
-                uploads={uploads}
-                p2pTransfers={p2pTransfers}
-                p2pTunnelState={p2pTunnelState}
-                onOpenShare={() => setShowShare(true)}
-                userCount={userCount}
-                roomId={roomId}
-                encryptionKey={encryptionKey}
-                currentUserName={userName}
-                onUploadFiles={handleUploadFiles}
-                onSendP2PFile={handleSendP2PFile}
-                onSendP2PFiles={handleSendP2PFiles}
-                onCancelP2PTransfer={handleCancelP2PTransfer}
-                onClearP2PTransfer={handleClearP2PTransfer}
-                onClearAllCompletedP2P={handleClearAllCompletedP2P}
-                onReconnectP2P={handleReconnectP2P}
-                onCancelUpload={handleCancelUpload}
-                onDeleteFile={handleDeleteFile}
-                onPreviewFile={setPreviewFile}
-                onActivity={() => updateLastActivity(false)}
-              />
-            </div>
+              <div className={`${activeTab === 'files' ? 'flex' : 'hidden'} md:flex flex-col flex-1 overflow-hidden`}>
+                <FileManager
+                  files={files}
+                  uploads={uploads}
+                  p2pTransfers={p2pTransfers}
+                  p2pTunnelState={p2pTunnelState}
+                  onOpenShare={() => setShowShare(true)}
+                  userCount={userCount}
+                  roomId={roomId}
+                  encryptionKey={encryptionKey}
+                  currentUserName={userName}
+                  initialMode={initialFileMode}
+                  onUploadFiles={handleUploadFiles}
+                  onSendP2PFile={handleSendP2PFile}
+                  onSendP2PFiles={handleSendP2PFiles}
+                  onCancelP2PTransfer={handleCancelP2PTransfer}
+                  onClearP2PTransfer={handleClearP2PTransfer}
+                  onClearAllCompletedP2P={handleClearAllCompletedP2P}
+                  onReconnectP2P={handleReconnectP2P}
+                  onCancelUpload={handleCancelUpload}
+                  onDeleteFile={handleDeleteFile}
+                  onPreviewFile={setPreviewFile}
+                  onActivity={() => updateLastActivity(false)}
+                />
+              </div>
+            </Suspense>
           </div>
 
           {/* Modals */}
@@ -1416,12 +1465,14 @@ export default function App() {
           )}
 
           {previewFile && (
-            <PreviewModal
-              file={previewFile}
-              roomId={roomId}
-              encryptionKey={encryptionKey}
-              onClose={() => setPreviewFile(null)}
-            />
+            <Suspense fallback={null}>
+              <PreviewModal
+                file={previewFile}
+                roomId={roomId}
+                encryptionKey={encryptionKey}
+                onClose={() => setPreviewFile(null)}
+              />
+            </Suspense>
           )}
 
           {showNameModal && (

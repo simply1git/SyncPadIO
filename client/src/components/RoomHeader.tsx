@@ -73,7 +73,7 @@ export function RoomHeader({
     <header
       className="sticky top-0 z-40 flex items-center justify-between px-3 sm:px-4 py-2.5 gap-2 transition-colors"
       style={{
-        background: 'rgba(11, 13, 19, 0.85)',
+        background: 'var(--header-bg)',
         backdropFilter: 'blur(16px)',
         WebkitBackdropFilter: 'blur(16px)',
         borderBottom: '1px solid var(--border)',
@@ -142,13 +142,21 @@ export function RoomHeader({
         )}
 
         {/* E2EE indicator */}
-        {hasEncryptionKey && (
+        {hasEncryptionKey ? (
           <span
             className="hidden sm:inline-flex items-center gap-1 text-[10px] font-medium px-1.5 py-0.5 rounded"
             style={{ background: 'rgba(34,197,94,0.15)', color: '#22c55e' }}
-            title="Zero-knowledge encryption key active in URL hash"
+            title="Zero-knowledge #k= encryption key active in URL hash (never sent to server)"
           >
             <ShieldCheck size={11} /> E2EE
+          </span>
+        ) : (
+          <span
+            className="hidden sm:inline-flex items-center gap-1 text-[10px] font-medium px-1.5 py-0.5 rounded"
+            style={{ background: 'rgba(245,158,11,0.12)', color: '#f59e0b' }}
+            title="Joined with room code only — share the full #k= link for true zero-knowledge E2EE"
+          >
+            <ShieldCheck size={11} /> Code Key
           </span>
         )}
 

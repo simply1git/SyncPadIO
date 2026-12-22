@@ -52,6 +52,8 @@ export interface P2PTransfer {
   blob?: Blob;
   downloadUrl?: string;
   error?: string;
+  verified?: boolean;
+  sha256?: string;
 }
 
 export interface RoomParticipant {
@@ -71,6 +73,8 @@ export interface P2PTunnelState {
   status: 'disconnected' | 'connecting' | 'connected';
   latencyMs: number | null;
   remotePeerId?: string;
+  sasEmojis?: string;
+  chunkSize?: number;
 }
 
 export interface WebRTCSignalPayload {

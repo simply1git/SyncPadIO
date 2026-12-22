@@ -1,7 +1,23 @@
 import { useState, useEffect } from 'react';
 import { Copy, Check, Lock, Unlock, Trash2, Code2, Eye, Clock } from 'lucide-react';
-import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
+import { PrismLight as SyntaxHighlighter } from 'react-syntax-highlighter';
 import { vscDarkPlus } from 'react-syntax-highlighter/dist/esm/styles/prism';
+import jsonLang from 'react-syntax-highlighter/dist/esm/languages/prism/json';
+import markupLang from 'react-syntax-highlighter/dist/esm/languages/prism/markup';
+import sqlLang from 'react-syntax-highlighter/dist/esm/languages/prism/sql';
+import tsLang from 'react-syntax-highlighter/dist/esm/languages/prism/typescript';
+import jsLang from 'react-syntax-highlighter/dist/esm/languages/prism/javascript';
+import pythonLang from 'react-syntax-highlighter/dist/esm/languages/prism/python';
+import bashLang from 'react-syntax-highlighter/dist/esm/languages/prism/bash';
+
+SyntaxHighlighter.registerLanguage('json', jsonLang);
+SyntaxHighlighter.registerLanguage('html', markupLang);
+SyntaxHighlighter.registerLanguage('markup', markupLang);
+SyntaxHighlighter.registerLanguage('sql', sqlLang);
+SyntaxHighlighter.registerLanguage('typescript', tsLang);
+SyntaxHighlighter.registerLanguage('javascript', jsLang);
+SyntaxHighlighter.registerLanguage('python', pythonLang);
+SyntaxHighlighter.registerLanguage('bash', bashLang);
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import toast from 'react-hot-toast';
@@ -173,7 +189,9 @@ export function SnippetCard({ snippet, myUserId, roomId, encryptionKey, disambig
         <div className="font-mono text-xs px-3 py-2.5 rounded flex items-center justify-between"
           style={{ background: 'var(--surface-2)', color: 'var(--text-faint)', letterSpacing: '0.12em' }}>
           <span>{'•'.repeat(Math.min(snippet.text.length - 8, 48))}</span>
-          <span className="text-[10px] uppercase font-sans tracking-normal opacity-70">Locked with Room Key</span>
+          <span className="text-[10px] uppercase font-sans tracking-normal opacity-70">
+            {snippet.text.startsWith('ENC:v3:') ? 'Needs full #k= link' : 'Locked with Room Key'}
+          </span>
         </div>
       ) : viewMode === 'markdown' && isLikelyMarkdown ? (
         <div className="prose prose-invert prose-sm max-w-none px-2 py-1 overflow-x-auto" style={{ color: 'var(--text)' }}>

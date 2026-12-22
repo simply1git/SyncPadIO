@@ -7,7 +7,9 @@ import {
   bytesToBase64,
   base64ToBytes,
   generateShareUrl,
+  ENC_PREFIX_V3,
   ENC_PREFIX_V2,
+  isHighEntropyKey,
   encryptFile,
   decryptFile,
   safeDecryptFile,
@@ -226,6 +228,32 @@ describe('SyncPadIO Cryptography Engine V2', () => {
       // Host has a custom hash key, but decryptText falls back to roomId
       const decrypted = await decryptText(ciphertext, roomId, 'differentHostKey');
       expect(decrypted).toBe(message);
+    });
+
+    it('uses fast HKDF v3 encryption for high-entropy #k= room keys and rejects wrong/missing keys', async () => {
+      const roomId = 'HKDF01';
+      const roomKey = await generateRoomKey();
+      expect(isHighEntropyKey(roomKey)).toBe(true);
+      expect(isHighEntropyKey('SHORT')).toBe(false);
+
+      const secretMsg = 'Zero-knowledge HKDF v3 snippet';
+      const ciphertext = await encryptText(secretMsg, roomId, roomKey);
+      expect(ciphertext.startsWith(ENC_PREFIX_V3)).toBe(true);
+      expect(isEncrypted(ciphertext)).toBe(true);
+
+      expect(await decryptText(ciphertext, roomId, roomKey)).toBe(secretMsg);
+      expect(await decryptText(ciphertext, roomId, undefined)).toBeNull();
+      expect(await decryptText(ciphertext, roomId, await generateRoomKey())).toBeNull();
+
+      // V3 binary file format: 4B magic ("SP3\0") + 12B IV + CT + 16B tag = size + 32
+      const payload = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+      const { encryptedBlob } = await encryptFile(new Blob([payload]), 'v3.bin', roomId, roomKey);
+      expect(encryptedBlob.size).toBe(payload.byteLength + 32);
+
+      const encBuf = await encryptedBlob.arrayBuffer();
+      const decBlob = await decryptFile(encBuf, roomId, roomKey);
+      expect(Array.from(new Uint8Array(await decBlob.arrayBuffer()))).toEqual(Array.from(payload));
+      await expect(decryptFile(encBuf, roomId, undefined)).rejects.toThrow();
     });
   });
 });

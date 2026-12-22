@@ -19,17 +19,11 @@ const ALLOWED_PREFIXES = [
   'functions/v1/',
 ];
 
-const CORS_HEADERS = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD',
-  'Access-Control-Allow-Headers': '*',
-  'Access-Control-Max-Age': '86400',
-};
-
 const STRIPPED_REQ_HEADERS = new Set([
   'host',
   'connection',
   'content-length',
+  'expect',
   'origin',
   'referer',
   'x-forwarded-for',
@@ -38,9 +32,54 @@ const STRIPPED_REQ_HEADERS = new Set([
   'x-real-ip',
 ]);
 
+const STATIC_ALLOWED_ORIGINS = new Set([
+  'https://sync-pad-io.vercel.app',
+  'capacitor://localhost',
+  'https://localhost',
+  ...(process.env.ALLOWED_ORIGIN
+    ? process.env.ALLOWED_ORIGIN.split(',').map((o) => o.trim()).filter(Boolean)
+    : []),
+]);
+
+function resolveAllowedOrigin(req) {
+  const origin = req.headers.get('origin');
+  if (!origin) return { origin: null, allowed: true };
+  if (STATIC_ALLOWED_ORIGINS.has(origin)) return { origin, allowed: true };
+  if (/^https:\/\/sync-pad-io-[a-z0-9-]+\.vercel\.app$/i.test(origin)) {
+    return { origin, allowed: true };
+  }
+  if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)) {
+    return { origin, allowed: true };
+  }
+  return { origin, allowed: false };
+}
+
+function buildCorsHeaders(allowedOrigin) {
+  const headers = {
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD',
+    'Access-Control-Allow-Headers': '*',
+    'Access-Control-Expose-Headers': '*',
+    'Access-Control-Max-Age': '86400',
+    Vary: 'Origin',
+  };
+  if (allowedOrigin) {
+    headers['Access-Control-Allow-Origin'] = allowedOrigin;
+  }
+  return headers;
+}
+
 export default async function handler(req) {
+  const { origin: reqOrigin, allowed } = resolveAllowedOrigin(req);
+  if (!allowed) {
+    return new Response(JSON.stringify({ error: 'Origin not allowed' }), {
+      status: 403,
+      headers: { 'Content-Type': 'application/json', Vary: 'Origin' },
+    });
+  }
+  const corsHeaders = buildCorsHeaders(reqOrigin);
+
   if (req.method === 'OPTIONS') {
-    return new Response(null, { status: 204, headers: CORS_HEADERS });
+    return new Response(null, { status: 204, headers: corsHeaders });
   }
 
   const incomingUrl = new URL(req.url);
@@ -60,7 +99,7 @@ export default async function handler(req) {
   if (!isAllowed) {
     return new Response(JSON.stringify({ error: 'Invalid Supabase proxy path' }), {
       status: 400,
-      headers: { 'Content-Type': 'application/json', ...CORS_HEADERS },
+      headers: { 'Content-Type': 'application/json', ...corsHeaders },
     });
   }
 
@@ -96,8 +135,11 @@ export default async function handler(req) {
     });
 
     const responseHeaders = new Headers(upstreamResponse.headers);
-    responseHeaders.set('Access-Control-Allow-Origin', '*');
-    responseHeaders.set('Access-Control-Expose-Headers', '*');
+    responseHeaders.delete('access-control-allow-origin');
+    responseHeaders.delete('access-control-expose-headers');
+    Object.entries(corsHeaders).forEach(([key, value]) => {
+      responseHeaders.set(key, value);
+    });
 
     return new Response(upstreamResponse.body, {
       status: upstreamResponse.status,
@@ -108,7 +150,7 @@ export default async function handler(req) {
     const message = err instanceof Error ? err.message : 'Upstream request failed';
     return new Response(JSON.stringify({ error: 'Proxy upstream error', message }), {
       status: 502,
-      headers: { 'Content-Type': 'application/json', ...CORS_HEADERS },
+      headers: { 'Content-Type': 'application/json', ...corsHeaders },
     });
   }
 }

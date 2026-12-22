@@ -3,12 +3,78 @@ import { createP2PStreamWriter, P2PStreamWriter, cleanupOPFSFile } from './opfsS
 import { playSuccessChime, triggerHapticSuccess, wakeLock } from './feedback';
 
 // ── WebRTC & SCTP Constants (RFC 8831 / RFC 8832 Gold Standards) ─────────────
-export const CHUNK_SIZE = 64 * 1024; // 64 KiB atomic SCTP chunk (Zero fragmentation)
-const BUFFERED_LOW_THRESHOLD = 128 * 1024; // 128 KiB native threshold
-const MAX_BUFFERED_AMOUNT = 384 * 1024; // 384 KiB high-water mark for kernel backpressure
+export const CHUNK_SIZE = 64 * 1024; // 64 KiB baseline safe SCTP chunk
+export const MAX_CHUNK_SIZE = 256 * 1024; // 256 KiB negotiated max SCTP chunk
+const BUFFERED_LOW_THRESHOLD = 128 * 1024; // 128 KiB baseline low-water mark
+const MAX_BUFFERED_AMOUNT = 384 * 1024; // 384 KiB baseline high-water mark
+const MAX_AUTO_HASH_BYTES = 50 * 1024 * 1024; // Cap automatic SHA-256 verification at 50 MiB to keep mobile RAM flat
 const CONNECTION_TIMEOUT_MS = 25000; // 25 seconds watchdog for STUN/TURN mobile links
 const OFFER_RETRY_DELAYS_MS = [3500, 9000]; // Recover missed broadcast offers automatically
 const PING_INTERVAL_MS = 4000; // 4 second latency heartbeat
+
+const SAS_EMOJI_ALPHABET = [
+  '🔐', '🚀', '⚡', '🌊', '🔥', '🌈', '⭐', '🌙',
+  '🍀', '🎯', '🎨', '🎵', '💎', '🦊', '🐼', '🦋',
+  '🐬', '🦅', '🐺', '🦁', '🐙', '🐢', '🐝', '🦉',
+  '🌵', '🌻', '🍁', '🍉', '🍋', '🍒', '🥑', '🌶️',
+  '🧩', '🧭', '⚓', '🛸', '🛰️', '📡', '🔮', '🎈',
+  '🏔️', '🌋', '🏝️', '🌲', '❄️', '☀️', '🌪️', '☄️',
+  '🛡️', '🗝️', '🧲', '⚙️', '🔭', '🧪', '🎸', '🏆',
+  '🚲', '⛵', '🚂', '✈️', '🎲', '🪁', '🧸', '🪐',
+];
+
+export function computeNegotiatedChunkSize(maxMessageSize?: number): number {
+  if (!maxMessageSize || !Number.isFinite(maxMessageSize) || maxMessageSize <= 0) {
+    return CHUNK_SIZE;
+  }
+  if (maxMessageSize >= MAX_CHUNK_SIZE) return MAX_CHUNK_SIZE;
+  if (maxMessageSize >= 128 * 1024) return 128 * 1024;
+  return CHUNK_SIZE;
+}
+
+function extractDtlsFingerprints(sdp?: string): string[] {
+  if (!sdp) return [];
+  return sdp
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.toLowerCase().startsWith('a=fingerprint:'))
+    .map((line) => line.toLowerCase());
+}
+
+/**
+ * Computes a deterministic 4-emoji Short Authentication String (SAS) from both
+ * peers' DTLS SDP fingerprints so either side can verify no signaling MITM occurred.
+ */
+export async function computeSasEmojis(localSdp?: string, remoteSdp?: string): Promise<string | undefined> {
+  if (typeof crypto === 'undefined' || !crypto.subtle?.digest) return undefined;
+  const combined = [...extractDtlsFingerprints(localSdp), ...extractDtlsFingerprints(remoteSdp)]
+    .sort()
+    .join('|');
+  if (!combined) return undefined;
+  try {
+    const hash = new Uint8Array(
+      await crypto.subtle.digest('SHA-256', new TextEncoder().encode(combined))
+    );
+    return [0, 1, 2, 3].map((i) => SAS_EMOJI_ALPHABET[hash[i] & 0x3f]).join(' ');
+  } catch {
+    return undefined;
+  }
+}
+
+async function computeBlobSha256(blob: Blob): Promise<string | undefined> {
+  if (typeof crypto === 'undefined' || !crypto.subtle?.digest || blob.size > MAX_AUTO_HASH_BYTES) {
+    return undefined;
+  }
+  try {
+    const buf = await blob.arrayBuffer();
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', buf));
+    return Array.from(digest)
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  } catch {
+    return undefined;
+  }
+}
 
 function buildDefaultRtcConfig(): RTCConfiguration {
   const iceServers: RTCIceServer[] = [
@@ -458,7 +524,17 @@ export class WebRTCTransferService {
           this.isConnectingPipe = false;
           this.clearAllConnectionTimeouts();
           this.clearOfferRetries();
-          this.updateTunnelState({ status: 'connected', remotePeerId: targetUserId });
+          const negotiatedChunk = computeNegotiatedChunkSize(pc.sctp?.maxMessageSize);
+          this.updateTunnelState({
+            status: 'connected',
+            remotePeerId: targetUserId,
+            chunkSize: negotiatedChunk,
+          });
+          computeSasEmojis(pc.localDescription?.sdp, pc.remoteDescription?.sdp).then((sasEmojis) => {
+            if (sasEmojis && this.persistentPC === pc) {
+              this.updateTunnelState({ sasEmojis });
+            }
+          });
         } else if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
           const wasConnecting = this.isConnectingPipe;
           this.isConnectingPipe = false;
@@ -871,9 +947,9 @@ export class WebRTCTransferService {
         return;
       }
 
-      // File Complete: Await pending disk writes, then finalize
+      // File Complete: Await pending disk writes, then finalize & verify SHA-256 if supplied
       if (msg.type === 'file-complete') {
-        await this.finalizeIncomingTransfer(msg.id);
+        await this.finalizeIncomingTransfer(msg.id, typeof msg.sha256 === 'string' ? msg.sha256 : undefined);
         return;
       }
 
@@ -889,14 +965,16 @@ export class WebRTCTransferService {
 
   private handleIncomingBinaryChunk(chunk: ArrayBuffer): void {
     if (!this.activeIncomingMeta) return;
+    // Capture byteLength BEFORE posting to the OPFS worker, which detaches transferable buffers
+    const chunkByteLength = chunk.byteLength;
 
     this.incomingWriteChain = this.incomingWriteChain.then(async () => {
       if (!this.activeIncomingWriter || !this.activeIncomingMeta) return;
 
       await this.activeIncomingWriter.write(chunk);
 
-      this.activeIncomingBytes += chunk.byteLength;
-      this.activeIncomingBytesSinceLast += chunk.byteLength;
+      this.activeIncomingBytes += chunkByteLength;
+      this.activeIncomingBytesSinceLast += chunkByteLength;
 
       const now = Date.now();
       const elapsed = (now - this.activeIncomingLastTime) / 1000;
@@ -920,7 +998,7 @@ export class WebRTCTransferService {
     });
   }
 
-  private async finalizeIncomingTransfer(_expectedId?: string): Promise<void> {
+  private async finalizeIncomingTransfer(_expectedId?: string, expectedSha256?: string): Promise<void> {
     try {
       await this.incomingWriteChain;
     } catch {
@@ -933,6 +1011,24 @@ export class WebRTCTransferService {
 
     try {
       const file = await this.activeIncomingWriter.finish();
+      let verified: boolean | undefined;
+
+      if (expectedSha256) {
+        const actualSha256 = await computeBlobSha256(file);
+        if (actualSha256) {
+          if (actualSha256 !== expectedSha256) {
+            this.updateTransfer(id, {
+              status: 'failed',
+              verified: false,
+              error: 'Integrity check failed (SHA-256 mismatch)',
+            });
+            cleanupOPFSFile(id).catch(() => {});
+            return;
+          }
+          verified = true;
+        }
+      }
+
       const downloadUrl = URL.createObjectURL(file);
 
       this.updateTransfer(id, {
@@ -947,6 +1043,8 @@ export class WebRTCTransferService {
         timestamp: timestamp || Date.now(),
         senderName: senderName || 'Peer',
         senderId: senderId,
+        verified,
+        sha256: expectedSha256,
       });
 
       playSuccessChime();
@@ -963,8 +1061,13 @@ export class WebRTCTransferService {
   }
 
   // ── High-Speed Dual-Channel Streaming Loop ────────────────────────────────
-  private async waitForBufferDrain(stream: RTCDataChannel, transferId: string): Promise<boolean> {
-    if (stream.bufferedAmount <= MAX_BUFFERED_AMOUNT) return true;
+  private async waitForBufferDrain(
+    stream: RTCDataChannel,
+    transferId: string,
+    highWater = MAX_BUFFERED_AMOUNT,
+    lowWater = BUFFERED_LOW_THRESHOLD
+  ): Promise<boolean> {
+    if (stream.bufferedAmount <= highWater) return true;
 
     return new Promise<boolean>((resolve) => {
       let resolved = false;
@@ -982,7 +1085,7 @@ export class WebRTCTransferService {
       const pollTimer = setInterval(() => {
         if (this.abortedTransfers.has(transferId) || stream.readyState !== 'open') {
           finish(false);
-        } else if (stream.bufferedAmount <= BUFFERED_LOW_THRESHOLD) {
+        } else if (stream.bufferedAmount <= lowWater) {
           finish(true);
         }
       }, 120);
@@ -1001,6 +1104,16 @@ export class WebRTCTransferService {
     }
 
     wakeLock.retain();
+    // Compute SHA-256 asynchronously alongside streaming (<= 50 MiB) so zero start latency is added
+    const sha256Promise = computeBlobSha256(file);
+    const negotiatedChunkSize = computeNegotiatedChunkSize(this.persistentPC?.sctp?.maxMessageSize);
+    const highWater = Math.max(MAX_BUFFERED_AMOUNT, negotiatedChunkSize * 6);
+    const lowWater = Math.max(BUFFERED_LOW_THRESHOLD, negotiatedChunkSize * 2);
+    try {
+      stream.bufferedAmountLowThreshold = lowWater;
+    } catch {
+      // Ignored on environments without writable threshold
+    }
 
     // 1. Send Header Frame over Control Channel
     try {
@@ -1039,15 +1152,15 @@ export class WebRTCTransferService {
           throw new Error('P2P connection closed during transfer');
         }
 
-        if (stream.bufferedAmount > MAX_BUFFERED_AMOUNT) {
-          const ok = await this.waitForBufferDrain(stream, transferId);
+        if (stream.bufferedAmount > highWater) {
+          const ok = await this.waitForBufferDrain(stream, transferId, highWater, lowWater);
           if (!ok || this.abortedTransfers.has(transferId)) {
             if (this.abortedTransfers.has(transferId)) return;
             throw new Error('Peer disconnected during transfer');
           }
         }
 
-        const chunkEnd = Math.min(offset + CHUNK_SIZE, file.size);
+        const chunkEnd = Math.min(offset + negotiatedChunkSize, file.size);
         const chunkSlice = file.slice(offset, chunkEnd);
         const chunkBuffer = await chunkSlice.arrayBuffer();
 
@@ -1087,10 +1200,11 @@ export class WebRTCTransferService {
       return;
     }
 
-    // 3. Send Complete Control Frame
+    // 3. Send Complete Control Frame (with SHA-256 integrity digest when computed)
+    const sha256 = await sha256Promise;
     if (ctrl.readyState === 'open') {
       try {
-        ctrl.send(JSON.stringify({ type: 'file-complete', id: transferId }));
+        ctrl.send(JSON.stringify({ type: 'file-complete', id: transferId, sha256 }));
       } catch {
         // Ignored
       }
@@ -1219,7 +1333,13 @@ export class WebRTCTransferService {
     });
 
     this.transfers.clear();
-    this.updateTunnelState({ status: 'disconnected', latencyMs: null, remotePeerId: undefined });
+    this.updateTunnelState({
+      status: 'disconnected',
+      latencyMs: null,
+      remotePeerId: undefined,
+      sasEmojis: undefined,
+      chunkSize: undefined,
+    });
     this.notify();
   }
 

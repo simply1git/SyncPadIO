@@ -1,5 +1,13 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { WebRTCTransferService, CHUNK_SIZE, DEFAULT_RTC_CONFIG } from './webrtcTransfer';
+import {
+  WebRTCTransferService,
+  CHUNK_SIZE,
+  MAX_CHUNK_SIZE,
+  DEFAULT_RTC_CONFIG,
+  computeNegotiatedChunkSize,
+  computeSasEmojis,
+} from './webrtcTransfer';
+import { sweepOrphanedOPFSFiles } from './opfsStorage';
 import { WebRTCSignalPayload } from '../types';
 
 describe('WebRTC P2P Direct Transfer Service', () => {
@@ -194,6 +202,8 @@ describe('WebRTC P2P Direct Transfer Service', () => {
       status: 'disconnected',
       latencyMs: null,
       remotePeerId: undefined,
+      sasEmojis: undefined,
+      chunkSize: undefined,
     });
   });
 
@@ -203,6 +213,29 @@ describe('WebRTC P2P Direct Transfer Service', () => {
     );
     expect(urls.some((u) => u.includes('openrelay.metered.ca'))).toBe(false);
     expect(urls.some((u) => u.includes('stun.l.google.com'))).toBe(true);
+  });
+
+  it('negotiates SCTP chunk sizes safely up to 256 KiB', () => {
+    expect(computeNegotiatedChunkSize(undefined)).toBe(CHUNK_SIZE);
+    expect(computeNegotiatedChunkSize(65536)).toBe(CHUNK_SIZE);
+    expect(computeNegotiatedChunkSize(131072)).toBe(128 * 1024);
+    expect(computeNegotiatedChunkSize(262144)).toBe(MAX_CHUNK_SIZE);
+    expect(computeNegotiatedChunkSize(1024 * 1024)).toBe(MAX_CHUNK_SIZE);
+  });
+
+  it('computes identical symmetric 4-emoji SAS fingerprints on both peers', async () => {
+    const sdpA = 'v=0\r\na=fingerprint:sha-256 AA:BB:CC:DD:11:22\r\n';
+    const sdpB = 'v=0\r\na=fingerprint:sha-256 99:88:77:66:55:44\r\n';
+    const sas1 = await computeSasEmojis(sdpA, sdpB);
+    const sas2 = await computeSasEmojis(sdpB, sdpA);
+    expect(sas1).toBeDefined();
+    expect(sas1).toBe(sas2);
+    expect(sas1?.split(' ').length).toBe(4);
+    expect(await computeSasEmojis('v=0\r\n', 'v=0\r\n')).toBeUndefined();
+  });
+
+  it('handles sweepOrphanedOPFSFiles safely when OPFS is unavailable', async () => {
+    expect(await sweepOrphanedOPFSFiles()).toBe(0);
   });
 });
 

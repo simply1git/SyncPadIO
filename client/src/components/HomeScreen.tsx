@@ -1,7 +1,10 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, lazy, Suspense } from 'react';
 import { Plus, ArrowRight, Zap, Fingerprint, Clock, QrCode, ScanLine, Download } from 'lucide-react';
 import { extractRoomCode, parseQrCodeData } from '../utils/helpers';
-import { QRScannerModal } from './QRScannerModal';
+
+const QRScannerModal = lazy(() =>
+  import('./QRScannerModal').then((m) => ({ default: m.QRScannerModal }))
+);
 
 interface Props {
   userName: string;
@@ -314,14 +317,16 @@ export function HomeScreen({
 
       {/* QR Code Camera / Image Scanner Modal */}
       {showScanner && (
-        <QRScannerModal
-          isOpen={showScanner}
-          onClose={() => setShowScanner(false)}
-          onScanSuccess={(code, customKey) => {
-            setShowScanner(false);
-            onJoinRoom(code, customKey);
-          }}
-        />
+        <Suspense fallback={null}>
+          <QRScannerModal
+            isOpen={showScanner}
+            onClose={() => setShowScanner(false)}
+            onScanSuccess={(code, customKey) => {
+              setShowScanner(false);
+              onJoinRoom(code, customKey);
+            }}
+          />
+        </Suspense>
       )}
     </div>
   );

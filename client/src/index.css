@@ -16,6 +16,7 @@
 
   /* Refined, airy dark palette with subtle obsidian-navy undertone */
   --bg: #0b0d13;
+  --header-bg: rgba(11, 13, 19, 0.85);
   --surface: #12151f;
   --surface-2: #181d2a;
   --border: rgba(255, 255, 255, 0.08);
@@ -46,6 +47,7 @@
 /* ── Light mode overrides ────────────────────────────────────────────────── */
 html.light-mode {
   --bg: #f8fafc;
+  --header-bg: rgba(255, 255, 255, 0.88);
   --surface: #ffffff;
   --surface-2: #f1f5f9;
   --border: #e2e8f0;

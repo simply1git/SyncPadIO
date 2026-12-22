@@ -29,6 +29,7 @@ interface Props {
   roomId: string;
   encryptionKey?: string;
   currentUserName?: string;
+  initialMode?: 'cloud' | 'p2p';
   onUploadFiles: (files: FileList | null) => void;
   onSendP2PFile?: (file: File) => void;
   onSendP2PFiles?: (files: FileList | File[]) => void;
@@ -52,6 +53,7 @@ export function FileManager({
   roomId,
   encryptionKey,
   currentUserName,
+  initialMode = 'cloud',
   onUploadFiles,
   onSendP2PFile,
   onSendP2PFiles,
@@ -65,7 +67,7 @@ export function FileManager({
   onActivity,
 }: Props) {
   // Mode switcher: 'cloud' or 'p2p'
-  const [activeMode, setActiveMode] = useState<'cloud' | 'p2p'>('cloud');
+  const [activeMode, setActiveMode] = useState<'cloud' | 'p2p'>(initialMode);
 
   // Cloud file state
   const [cloudDragActive, setCloudDragActive] = useState(false);
@@ -119,16 +121,81 @@ export function FileManager({
 
   const handleP2PDragLeave = () => setP2pDragActive(false);
 
-  const handleP2PDrop = (e: React.DragEvent) => {
+  const collectDroppedEntries = async (dataTransfer: DataTransfer): Promise<File[]> => {
+    const items = dataTransfer.items ? Array.from(dataTransfer.items) : [];
+    const collected: File[] = [];
+
+    const readEntry = async (entry: FileSystemEntry): Promise<void> => {
+      if (entry.isFile) {
+        const file = await new Promise<File | null>((resolve) => {
+          (entry as FileSystemFileEntry).file(
+            (f) => resolve(f),
+            () => resolve(null)
+          );
+        });
+        if (file) collected.push(file);
+      } else if (entry.isDirectory) {
+        const reader = (entry as FileSystemDirectoryEntry).createReader();
+        const readAll = async (): Promise<FileSystemEntry[]> => {
+          const entries: FileSystemEntry[] = [];
+          let batch: FileSystemEntry[];
+          do {
+            batch = await new Promise<FileSystemEntry[]>((resolve) => {
+              reader.readEntries(
+                (res) => resolve(res),
+                () => resolve([])
+              );
+            });
+            entries.push(...batch);
+          } while (batch.length > 0);
+          return entries;
+        };
+        const children = await readAll();
+        for (const child of children) {
+          await readEntry(child);
+        }
+      }
+    };
+
+    const hasEntries = items.some((item) => typeof item.webkitGetAsEntry === 'function');
+    if (hasEntries) {
+      for (const item of items) {
+        const entry = item.webkitGetAsEntry?.();
+        if (entry) {
+          await readEntry(entry);
+        }
+      }
+    }
+
+    if (collected.length === 0 && dataTransfer.files?.length > 0) {
+      return Array.from(dataTransfer.files);
+    }
+    return collected;
+  };
+
+  const handleP2PDrop = async (e: React.DragEvent) => {
     e.preventDefault();
     setP2pDragActive(false);
-    if (!e.dataTransfer.files || e.dataTransfer.files.length === 0) return;
+    const droppedFiles = await collectDroppedEntries(e.dataTransfer);
+    if (droppedFiles.length === 0) return;
 
     if (onSendP2PFiles) {
-      onSendP2PFiles(e.dataTransfer.files);
+      onSendP2PFiles(droppedFiles);
     } else if (onSendP2PFile) {
-      Array.from(e.dataTransfer.files).forEach(f => onSendP2PFile(f));
+      droppedFiles.forEach(f => onSendP2PFile(f));
     }
+  };
+
+  const handleP2PPaste = (e: React.ClipboardEvent) => {
+    const pastedFiles = e.clipboardData?.files;
+    if (!pastedFiles || pastedFiles.length === 0) return;
+    e.preventDefault();
+    if (onSendP2PFiles) {
+      onSendP2PFiles(pastedFiles);
+    } else if (onSendP2PFile) {
+      Array.from(pastedFiles).forEach(f => onSendP2PFile(f));
+    }
+    toast.success(`Streaming ${pastedFiles.length} pasted file${pastedFiles.length > 1 ? 's' : ''} via P2P`);
   };
 
   const handleP2PFileInput = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -607,10 +674,12 @@ export function FileManager({
       {/* ── MODE 2: DIRECT P2P STREAM (WEBRTC) ──────────────────────────── */}
       {activeMode === 'p2p' && (
         <div
-          className="flex flex-col flex-1 overflow-hidden"
+          className="flex flex-col flex-1 overflow-hidden focus:outline-none"
+          tabIndex={0}
           onDragOver={handleP2PDragOver}
           onDragLeave={handleP2PDragLeave}
           onDrop={handleP2PDrop}
+          onPaste={handleP2PPaste}
         >
           {/* P2P Dedicated Dropzone (Identical to Cloud Storage dropzone layout) */}
           <div className="m-3 space-y-2">
@@ -642,9 +711,24 @@ export function FileManager({
                   </span>
                   <span className="text-zinc-600 hidden sm:inline">•</span>
                   {p2pTunnelState?.status === 'connected' ? (
-                    <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded-full border border-emerald-500/20">
+                    <span
+                      className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded-full border border-emerald-500/20"
+                      title={
+                        p2pTunnelState.chunkSize
+                          ? `Negotiated SCTP chunk: ${Math.round(p2pTunnelState.chunkSize / 1024)} KiB · OPFS Worker Streaming`
+                          : 'Direct WebRTC DataChannel active'
+                      }
+                    >
                       <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                      P2P Tunnel Active {p2pTunnelState.latencyMs !== null ? `(${p2pTunnelState.latencyMs}ms)` : '· Ready'}
+                      <span>P2P Active {p2pTunnelState.latencyMs !== null ? `(${p2pTunnelState.latencyMs}ms)` : '· Ready'}</span>
+                      {p2pTunnelState.sasEmojis && (
+                        <span
+                          className="ml-0.5 pl-1.5 border-l border-emerald-500/30 tracking-tight"
+                          title="Verify these 4 emojis match on both devices to confirm zero MITM"
+                        >
+                          {p2pTunnelState.sasEmojis}
+                        </span>
+                      )}
                     </span>
                   ) : p2pTunnelState?.status === 'connecting' ? (
                     <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-amber-400 bg-amber-500/10 px-2 py-0.5 rounded-full border border-amber-500/20">

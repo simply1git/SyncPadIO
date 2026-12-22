@@ -9,10 +9,29 @@
  * - Backward compatibility with legacy "ENC:" format.
  */
 
+export const ENC_PREFIX_V3 = 'ENC:v3:';
 export const ENC_PREFIX_V2 = 'ENC:v2:';
 export const ENC_PREFIX_LEGACY = 'ENC:';
 const PBKDF2_ITERATIONS = 100_000;
 const CHUNK_SIZE = 8192;
+const FILE_MAGIC_V3 = new Uint8Array([0x53, 0x50, 0x33, 0x00]); // "SP3\0"
+
+/**
+ * Checks whether a secret carries full 256-bit URL-safe key entropy (e.g. from generateRoomKey()).
+ */
+export function isHighEntropyKey(secret?: string): boolean {
+  if (!secret) return false;
+  const trimmed = secret.trim();
+  return trimmed.length >= 32 && /^[A-Za-z0-9_-]+$/.test(trimmed);
+}
+
+function hasFileMagicV3(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < FILE_MAGIC_V3.byteLength) return false;
+  for (let i = 0; i < FILE_MAGIC_V3.byteLength; i++) {
+    if (bytes[i] !== FILE_MAGIC_V3[i]) return false;
+  }
+  return true;
+}
 
 /**
  * Safely converts an ArrayBuffer/Uint8Array to a Base64 string in chunks.
@@ -107,11 +126,53 @@ export async function deriveKey(roomId: string, customSecret?: string): Promise<
 }
 
 /**
+ * Fast HKDF-SHA256 key derivation for high-entropy random #k= room keys.
+ * Skips 100k PBKDF2 rounds because the input already carries full cryptographic entropy.
+ */
+async function deriveHkdfKey(roomId: string, secret: string): Promise<CryptoKey> {
+  const cleanRoom = roomId.trim().toUpperCase();
+  const cleanSecret = secret.trim();
+  const cacheKey = `hkdf:${cleanRoom}:${cleanSecret}`;
+  const cached = keyCache.get(cacheKey);
+  if (cached) return cached;
+
+  const salt = await getRoomSalt(cleanRoom);
+  const info = new TextEncoder().encode(`syncpadio-aes-gcm-v3:${cleanRoom}`);
+  const keyMaterial = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(cleanSecret),
+    'HKDF',
+    false,
+    ['deriveKey']
+  );
+
+  const key = await crypto.subtle.deriveKey(
+    {
+      name: 'HKDF',
+      hash: 'SHA-256',
+      salt: salt as unknown as BufferSource,
+      info: info as unknown as BufferSource,
+    },
+    keyMaterial,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt']
+  );
+
+  keyCache.set(cacheKey, key);
+  return key;
+}
+
+/**
  * Encrypt plaintext using AES-256-GCM.
- * Returns formatted string: "ENC:v2:<base64(12-byte IV + ciphertext + tag)>"
+ * Uses fast HKDF ("ENC:v3:") when given a high-entropy #k= key;
+ * falls back to PBKDF2 ("ENC:v2:") for short passphrases or room-code keys.
  */
 export async function encryptText(plaintext: string, roomId: string, customSecret?: string): Promise<string> {
-  const key = await deriveKey(roomId, customSecret);
+  const useV3 = isHighEntropyKey(customSecret);
+  const key = useV3
+    ? await deriveHkdfKey(roomId, customSecret!)
+    : await deriveKey(roomId, customSecret);
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const encodedPlaintext = new TextEncoder().encode(plaintext);
 
@@ -125,18 +186,36 @@ export async function encryptText(plaintext: string, roomId: string, customSecre
   combined.set(iv);
   combined.set(new Uint8Array(cipherBuf), iv.byteLength);
 
-  return ENC_PREFIX_V2 + bytesToBase64(combined);
+  return (useV3 ? ENC_PREFIX_V3 : ENC_PREFIX_V2) + bytesToBase64(combined);
 }
 
 /**
  * Decrypt an encrypted text string.
- * Supports modern "ENC:v2:" and legacy "ENC:" format.
+ * Supports modern "ENC:v3:" (HKDF), "ENC:v2:" (PBKDF2), and legacy "ENC:" format.
  * Returns null if decryption fails.
  */
 export async function decryptText(encrypted: string, roomId: string, customSecret?: string): Promise<string | null> {
   if (!isEncrypted(encrypted)) return null;
 
   try {
+    // 0. Try modern V3 format (HKDF-SHA256 for high-entropy #k= keys)
+    if (encrypted.startsWith(ENC_PREFIX_V3)) {
+      if (!customSecret || customSecret.trim() === '') return null;
+      const payloadBase64 = encrypted.slice(ENC_PREFIX_V3.length);
+      const combined = base64ToBytes(payloadBase64);
+      if (combined.byteLength < 13) return null;
+
+      const iv = combined.slice(0, 12);
+      const ciphertext = combined.slice(12);
+      const key = await deriveHkdfKey(roomId, customSecret);
+      const plainBuf = await crypto.subtle.decrypt(
+        { name: 'AES-GCM', iv },
+        key,
+        ciphertext
+      );
+      return new TextDecoder().decode(plainBuf);
+    }
+
     // 1. Try modern V2 format
     if (encrypted.startsWith(ENC_PREFIX_V2)) {
       const payloadBase64 = encrypted.slice(ENC_PREFIX_V2.length);
@@ -216,7 +295,10 @@ export async function decryptText(encrypted: string, roomId: string, customSecre
  * Check if a text payload is encrypted
  */
 export const isEncrypted = (text: string): boolean => {
-  return typeof text === 'string' && (text.startsWith(ENC_PREFIX_V2) || text.startsWith(ENC_PREFIX_LEGACY));
+  return (
+    typeof text === 'string' &&
+    (text.startsWith(ENC_PREFIX_V3) || text.startsWith(ENC_PREFIX_V2) || text.startsWith(ENC_PREFIX_LEGACY))
+  );
 };
 
 /**
@@ -308,7 +390,10 @@ export async function encryptFile(
   roomId: string,
   customSecret?: string
 ): Promise<EncryptedFileResult> {
-  const key = await deriveKey(roomId, customSecret);
+  const useV3 = isHighEntropyKey(customSecret);
+  const key = useV3
+    ? await deriveHkdfKey(roomId, customSecret!)
+    : await deriveKey(roomId, customSecret);
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const fileBuffer = await file.arrayBuffer();
 
@@ -318,8 +403,9 @@ export async function encryptFile(
     fileBuffer
   );
 
-  // Directly construct Blob from [iv, cipherBuf] without copying into a single giant array in JS
-  const encryptedBlob = new Blob([iv, cipherBuf], { type: 'application/octet-stream' });
+  // Directly construct Blob without copying into a single giant array in JS
+  const parts: BlobPart[] = useV3 ? [FILE_MAGIC_V3, iv, cipherBuf] : [iv, cipherBuf];
+  const encryptedBlob = new Blob(parts, { type: 'application/octet-stream' });
 
   return {
     encryptedBlob,
@@ -331,8 +417,8 @@ export async function encryptFile(
 
 /**
  * High-performance client-side file decryption using native Web Crypto AES-256-GCM.
- * Expects binary format: [12-byte IV][Ciphertext + 16-byte Tag].
- * Uses zero-offset memory alignment for 100% cross-browser reliability.
+ * Supports V3 binary format ("SP3\0" + 12-byte IV + CT/tag via HKDF)
+ * and V2 binary format (12-byte IV + CT/tag via PBKDF2).
  */
 export async function decryptFile(
   encryptedData: ArrayBuffer | ArrayBufferView,
@@ -343,6 +429,24 @@ export async function decryptFile(
   const bytes = encryptedData instanceof ArrayBuffer
     ? new Uint8Array(encryptedData)
     : new Uint8Array(encryptedData.buffer, encryptedData.byteOffset, encryptedData.byteLength);
+
+  if (hasFileMagicV3(bytes)) {
+    if (bytes.byteLength < 32) {
+      throw new Error('Encrypted V3 payload too short for AES-GCM (minimum 32 bytes required)');
+    }
+    if (!customSecret || customSecret.trim() === '') {
+      throw new Error('Missing #k= encryption key for V3 encrypted file');
+    }
+    const iv = bytes.slice(4, 16);
+    const ciphertext = bytes.slice(16);
+    const key = await deriveHkdfKey(roomId, customSecret);
+    const plainBuf = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv },
+      key,
+      ciphertext
+    );
+    return new Blob([plainBuf], { type: mimeType || 'application/octet-stream' });
+  }
 
   if (bytes.byteLength < 28) {
     throw new Error('Encrypted payload too short for AES-GCM (minimum 28 bytes required)');
