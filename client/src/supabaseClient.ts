@@ -142,7 +142,9 @@ export async function fetchWithSupabaseFallback(
   }
 }
 
-// Create client with validation (disable auth persistence to fix quota errors)
+export const isAuthRlsV3Enabled = import.meta.env.VITE_AUTH_RLS_V3 === 'true';
+
+// Create client with validation (disable auth persistence unless RLS V3 anonymous auth is enabled)
 const dummyStorage = {
   getItem: () => null,
   setItem: () => {},
@@ -151,13 +153,54 @@ const dummyStorage = {
 
 export const supabase = createClient(supabaseUrl, supabaseAnonKey, {
   auth: {
-    persistSession: false,
-    storage: dummyStorage
+    persistSession: isAuthRlsV3Enabled,
+    autoRefreshToken: isAuthRlsV3Enabled,
+    ...(isAuthRlsV3Enabled ? {} : { storage: dummyStorage }),
   },
   global: {
     fetch: fetchWithSupabaseFallback,
   }
 });
+
+/**
+ * Ensures an anonymous Supabase Auth JWT exists when VITE_AUTH_RLS_V3=true.
+ * No-op under legacy V2 open-anon RLS.
+ */
+export async function ensureAnonymousAuth(): Promise<string | null> {
+  if (!isAuthRlsV3Enabled) return null;
+  try {
+    const { data: sessionData } = await supabase.auth.getSession();
+    if (sessionData.session?.user?.id) return sessionData.session.user.id;
+    const { data, error } = await supabase.auth.signInAnonymously();
+    if (error || !data.user) return null;
+    return data.user.id;
+  } catch {
+    return null;
+  }
+}
+
+export async function ensureRoomMembership(
+  roomId: string,
+  role: 'creator' | 'member'
+): Promise<boolean> {
+  if (!isAuthRlsV3Enabled) return true;
+  const uid = await ensureAnonymousAuth();
+  if (!uid) return false;
+  const { error } = await supabase.from('room_members').upsert(
+    { room_id: roomId.toUpperCase(), user_id: uid, role },
+    { onConflict: 'room_id,user_id' }
+  );
+  return !error;
+}
+
+export async function checkRoomExistsV3(roomId: string): Promise<boolean | null> {
+  if (!isAuthRlsV3Enabled) return null;
+  const { data, error } = await supabase.rpc('room_exists', {
+    target_room_id: roomId.toUpperCase(),
+  });
+  if (error) return null;
+  return Boolean(data);
+}
 
 // Export raw config for XHR-based uploads (progress tracking)
 export { supabaseUrl, supabaseAnonKey };

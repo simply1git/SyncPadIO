@@ -1,7 +1,14 @@
 import { useState, useEffect, useRef, useCallback, useMemo, lazy, Suspense } from 'react';
 import { RealtimeChannel } from '@supabase/supabase-js';
 import { Toaster, toast } from 'react-hot-toast';
-import { supabase, isProxyFallbackActive } from './supabaseClient';
+import {
+  supabase,
+  isProxyFallbackActive,
+  isAuthRlsV3Enabled,
+  ensureAnonymousAuth,
+  ensureRoomMembership,
+  checkRoomExistsV3,
+} from './supabaseClient';
 import { useRoomLifecycle, TWENTY_FOUR_HOURS_MS, DEFAULT_EPHEMERAL_TIMEOUT_MS } from './hooks/useRoomLifecycle';
 import { uploadFileToRoom, deleteFileFromRoom } from './utils/roomUtils';
 import { encryptText, generateRoomKey, getRoomKeyFromHash, setRoomKeyToHash } from './utils/crypto';
@@ -799,6 +806,9 @@ export default function App() {
 
       const initialStatus = initialKeep24h ? 'keep-24h' : 'active';
       const persistRoom = async (): Promise<boolean> => {
+        if (isAuthRlsV3Enabled) {
+          await ensureAnonymousAuth();
+        }
         for (let attempt = 0; attempt < 2; attempt++) {
           const { error } = await supabase.from('rooms').upsert({
             id: cleanId,
@@ -806,7 +816,12 @@ export default function App() {
             last_activity: now,
             status: initialStatus,
           }, { onConflict: 'id' });
-          if (!error) return true;
+          if (!error) {
+            if (isAuthRlsV3Enabled) {
+              await ensureRoomMembership(cleanId, 'creator');
+            }
+            return true;
+          }
           if (attempt === 0) {
             await new Promise((r) => setTimeout(r, 600));
           } else {
@@ -848,7 +863,18 @@ export default function App() {
       return;
     }
 
-    // ONLINE: Launch parallel network queries (One single concurrent round-trip!)
+    // ONLINE: Launch parallel network queries (with opt-in Anonymous Auth + RLS V3 membership)
+    if (isAuthRlsV3Enabled) {
+      await ensureAnonymousAuth();
+      const existsV3 = await checkRoomExistsV3(cleanId);
+      if (existsV3 === false) {
+        toast.error(`Room "${cleanId}" not found. Check code or create a session.`);
+        setIsJoining(false);
+        return;
+      }
+      await ensureRoomMembership(cleanId, 'member');
+    }
+
     const roomCheckPromise = supabase
       .from('rooms')
       .select('id, last_activity, status')
@@ -1536,6 +1562,7 @@ export default function App() {
           {showBiometricModal && (
             <BiometricModal
               roomId={roomId}
+              encryptionKey={encryptionKey}
               isOpen={showBiometricModal}
               onClose={() => setShowBiometricModal(false)}
               onLockSession={() => setIsLocked(true)}
@@ -1556,6 +1583,10 @@ export default function App() {
             <LockScreen
               roomId={roomId}
               onUnlocked={() => setIsLocked(false)}
+              onKeyUnwrapped={(key) => {
+                setEncryptionKey(key);
+                setRoomKeyToHash(key);
+              }}
               onLeaveRoom={handleLeaveRoom}
             />
           )}

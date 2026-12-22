@@ -1,15 +1,21 @@
 import { useState, FormEvent } from 'react';
 import { Fingerprint, Lock, KeyRound, LogOut } from 'lucide-react';
 import toast from 'react-hot-toast';
-import { verifyRoomPasskey, setRoomLocked } from '../utils/webAuthn';
+import {
+  verifyRoomPasskey,
+  setRoomLocked,
+  hasPrfWrappedKey,
+  unwrapRoomKeyWithPrf,
+} from '../utils/webAuthn';
 
 interface Props {
   roomId: string;
   onUnlocked: () => void;
+  onKeyUnwrapped?: (key: string) => void;
   onLeaveRoom: () => void;
 }
 
-export function LockScreen({ roomId, onUnlocked, onLeaveRoom }: Props) {
+export function LockScreen({ roomId, onUnlocked, onKeyUnwrapped, onLeaveRoom }: Props) {
   const [loading, setLoading] = useState(false);
   const [passphrase, setPassphrase] = useState('');
   const [showPassphraseInput, setShowPassphraseInput] = useState(false);
@@ -17,6 +23,15 @@ export function LockScreen({ roomId, onUnlocked, onLeaveRoom }: Props) {
   const handleBiometricUnlock = async () => {
     setLoading(true);
     try {
+      if (hasPrfWrappedKey(roomId)) {
+        const unwrappedKey = await unwrapRoomKeyWithPrf(roomId);
+        if (unwrappedKey) {
+          onKeyUnwrapped?.(unwrappedKey);
+          toast.success('Room key decrypted with Hardware PRF');
+          onUnlocked();
+          return;
+        }
+      }
       const verified = await verifyRoomPasskey(roomId);
       if (verified) {
         toast.success('Room unlocked with Biometrics');

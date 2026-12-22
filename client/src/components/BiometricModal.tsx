@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { Shield, ShieldAlert, Fingerprint, Trash2, Lock, X } from 'lucide-react';
+import { useState, useEffect } from 'react';
+import { Shield, ShieldAlert, Fingerprint, Trash2, Lock, X, ShieldCheck } from 'lucide-react';
 import toast from 'react-hot-toast';
 import {
   isWebAuthnSupported,
@@ -7,19 +7,31 @@ import {
   registerRoomPasskey,
   removeRoomPasskey,
   setRoomLocked,
+  isPrfSupported,
+  hasPrfWrappedKey,
+  wrapRoomKeyWithPrf,
 } from '../utils/webAuthn';
 
 interface Props {
   roomId: string;
+  encryptionKey?: string;
   isOpen: boolean;
   onClose: () => void;
   onLockSession: () => void;
 }
 
-export function BiometricModal({ roomId, isOpen, onClose, onLockSession }: Props) {
+export function BiometricModal({ roomId, encryptionKey, isOpen, onClose, onLockSession }: Props) {
   const [loading, setLoading] = useState(false);
+  const [prfAvailable, setPrfAvailable] = useState(false);
+  const [prfWrapped, setPrfWrapped] = useState(() => hasPrfWrappedKey(roomId));
   const isSupported = isWebAuthnSupported();
   const hasPasskey = hasRoomPasskey(roomId);
+
+  useEffect(() => {
+    if (!isOpen || !isSupported) return;
+    setPrfWrapped(hasPrfWrappedKey(roomId));
+    isPrfSupported().then(setPrfAvailable).catch(() => setPrfAvailable(false));
+  }, [isOpen, isSupported, roomId]);
 
   if (!isOpen) return null;
 
@@ -27,10 +39,37 @@ export function BiometricModal({ roomId, isOpen, onClose, onLockSession }: Props
     setLoading(true);
     try {
       await registerRoomPasskey(roomId, 'Platform Authenticator');
+      if (prfAvailable && encryptionKey) {
+        try {
+          const wrapped = await wrapRoomKeyWithPrf(roomId, encryptionKey);
+          setPrfWrapped(wrapped);
+        } catch {
+          // Graceful fallback: passkey lock still works even if PRF prompt cancelled
+        }
+      }
       toast.success('Biometric Passkey registered successfully!');
       onClose();
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Registration failed';
+      toast.error(msg);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleWrapKeyWithPrf = async () => {
+    if (!encryptionKey) return;
+    setLoading(true);
+    try {
+      const ok = await wrapRoomKeyWithPrf(roomId, encryptionKey);
+      if (ok) {
+        setPrfWrapped(true);
+        toast.success('Room #k= key wrapped with hardware PRF!');
+      } else {
+        toast.error('Authenticator did not return PRF output');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'PRF wrapping failed';
       toast.error(msg);
     } finally {
       setLoading(false);
@@ -113,17 +152,33 @@ export function BiometricModal({ roomId, isOpen, onClose, onLockSession }: Props
             {hasPasskey ? (
               <div className="space-y-3">
                 <div
-                  className="p-3.5 rounded-xl flex items-center justify-between"
+                  className="p-3.5 rounded-xl flex items-center justify-between gap-2"
                   style={{
                     background: 'rgba(34, 197, 94, 0.1)',
                     border: '1px solid rgba(34, 197, 94, 0.25)',
                   }}
                 >
                   <div className="flex items-center gap-2 text-xs font-medium text-emerald-400">
-                    <Shield size={16} />
-                    <span>Passkey Configured on this Device</span>
+                    {prfWrapped ? <ShieldCheck size={16} /> : <Shield size={16} />}
+                    <span>
+                      {prfWrapped
+                        ? 'Hardware Key Wrapping (PRF) Active'
+                        : 'Passkey Configured on this Device'}
+                    </span>
                   </div>
                 </div>
+
+                {prfAvailable && !prfWrapped && encryptionKey && (
+                  <button
+                    onClick={handleWrapKeyWithPrf}
+                    disabled={loading}
+                    className="btn-ghost w-full py-1.5 text-xs font-medium flex items-center justify-center gap-1.5"
+                    style={{ borderColor: 'rgba(56,189,248,0.35)', color: 'var(--accent)' }}
+                  >
+                    <ShieldCheck size={13} />
+                    {loading ? 'Wrapping Key…' : 'Upgrade to Hardware PRF Key Wrapping'}
+                  </button>
+                )}
 
                 <div className="flex gap-2">
                   <button
